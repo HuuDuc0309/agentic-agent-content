@@ -1,0 +1,256 @@
+import json
+from collections.abc import AsyncIterator
+from typing import Any
+
+import httpx
+from contracts.api import (
+    AgentChatRequest,
+    FootageBatchSearchRequest,
+    FootageBatchSearchResponse,
+    FootageItemDTO,
+    FootageListResponse,
+    FootageMetadataPatchRequest,
+    FootagePresignRequest,
+    FootagePresignResponse,
+)
+from contracts.enums import ErrorCode, FootageStatus, Orientation
+from contracts.errors import ErrorDetail, ErrorResponse
+
+from core_api.config import Settings, get_settings
+from core_api.errors import AppError, get_request_id
+
+
+def _map_upstream_http_error(service_label: str, response: httpx.Response) -> AppError:
+    status = response.status_code
+    message = f"{service_label} returned HTTP {status}."
+    code = ErrorCode.UPSTREAM_UNAVAILABLE
+    details: list[ErrorDetail] = []
+
+    try:
+        err_resp = ErrorResponse.model_validate(response.json())
+        code = err_resp.error.code
+        message = err_resp.error.message
+        details = err_resp.error.details
+    except Exception:
+        if status == 404:
+            code = ErrorCode.NOT_FOUND
+        elif status == 409:
+            code = ErrorCode.CONFLICT_STATE_TRANSITION
+        elif status == 422:
+            code = ErrorCode.VALIDATION_ERROR
+        elif status == 504:
+            code = ErrorCode.DEPENDENCY_TIMEOUT
+
+    mapped_status = status if status in (400, 404, 409, 422, 502, 503, 504) else 502
+    return AppError(code=code, status_code=mapped_status, message=message, details=details)
+
+
+class AgentServiceClient:
+    def __init__(self, settings: Settings) -> None:
+        self.base_url = settings.agent_service_url.rstrip("/")
+        self.token = settings.internal_service_token
+        self.timeout = httpx.Timeout(
+            connect=settings.agent_sse_connect_timeout_s,
+            read=settings.agent_sse_read_timeout_s,
+            write=settings.internal_http_timeout_s,
+            pool=settings.internal_http_timeout_s,
+        )
+
+    async def stream_chat(
+        self,
+        project_id: str,
+        payload: AgentChatRequest,
+        request_id: str,
+    ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+        url = f"{self.base_url}/internal/agent/projects/{project_id}/chat"
+        headers = {
+            "X-Internal-Service-Token": self.token,
+            "X-Request-Id": request_id,
+            "Accept": "text/event-stream",
+        }
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                async with client.stream(
+                    "POST",
+                    url,
+                    json=payload.model_dump(mode="json"),
+                    headers=headers,
+                ) as response:
+                    if response.status_code >= 400:
+                        await response.aread()
+                        raise _map_upstream_http_error("agent-service", response)
+
+                    event_name: str | None = None
+                    data_lines: list[str] = []
+
+                    async for line in response.aiter_lines():
+                        if line == "":
+                            if event_name is not None or data_lines:
+                                raw_data = "\n".join(data_lines)
+                                parsed: dict[str, Any] = {}
+                                if raw_data:
+                                    try:
+                                        parsed = json.loads(raw_data)
+                                    except json.JSONDecodeError:
+                                        parsed = {"raw": raw_data}
+                                yield (event_name or "message", parsed)
+                                event_name = None
+                                data_lines = []
+                            continue
+
+                        if line.startswith(":"):
+                            continue
+                        if line.startswith("event:"):
+                            event_name = line[len("event:") :].strip()
+                        elif line.startswith("data:"):
+                            data_lines.append(line[len("data:") :].strip())
+
+                    if event_name is not None or data_lines:
+                        raw_data = "\n".join(data_lines)
+                        parsed = json.loads(raw_data) if raw_data else {}
+                        yield (event_name or "message", parsed)
+        except AppError:
+            raise
+        except httpx.TimeoutException as exc:
+            raise AppError(
+                code=ErrorCode.DEPENDENCY_TIMEOUT,
+                status_code=504,
+                message="Timed out waiting for agent-service SSE stream.",
+            ) from exc
+        except httpx.RequestError as exc:
+            raise AppError(
+                code=ErrorCode.UPSTREAM_UNAVAILABLE,
+                status_code=503,
+                message=f"agent-service is unavailable: {exc}",
+            ) from exc
+
+
+class FootageServiceClient:
+    def __init__(self, settings: Settings) -> None:
+        self.base_url = settings.footage_service_url.rstrip("/")
+        self.token = settings.internal_service_token
+        self.timeout = httpx.Timeout(settings.internal_http_timeout_s)
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "X-Internal-Service-Token": self.token,
+            "X-Request-Id": get_request_id(),
+        }
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
+        files: Any = None,
+        data: dict[str, Any] | None = None,
+    ) -> httpx.Response:
+        url = f"{self.base_url}{path}"
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                response = await client.request(
+                    method,
+                    url,
+                    headers=self._headers(),
+                    params=params,
+                    json=json_body,
+                    files=files,
+                    data=data,
+                )
+        except httpx.TimeoutException as exc:
+            raise AppError(
+                code=ErrorCode.DEPENDENCY_TIMEOUT,
+                status_code=504,
+                message=f"Timed out calling footage-service {method} {path}.",
+            ) from exc
+        except httpx.RequestError as exc:
+            raise AppError(
+                code=ErrorCode.UPSTREAM_UNAVAILABLE,
+                status_code=503,
+                message=f"footage-service is unavailable: {exc}",
+            ) from exc
+
+        if response.status_code >= 400:
+            raise _map_upstream_http_error("footage-service", response)
+        return response
+
+    async def list_footage(
+        self,
+        *,
+        status: FootageStatus | None = None,
+        orientation: Orientation | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> FootageListResponse:
+        params: dict[str, Any] = {"limit": limit, "offset": offset}
+        if status is not None:
+            params["status"] = status.value
+        if orientation is not None:
+            params["orientation"] = orientation.value
+        resp = await self._request("GET", "/internal/footage", params=params)
+        return FootageListResponse.model_validate(resp.json())
+
+    async def upload_footage(
+        self,
+        *,
+        filename: str,
+        content: bytes,
+        content_type: str | None,
+        metadata_json: str,
+    ) -> FootageItemDTO:
+        files = {
+            "file": (
+                filename or "upload.mp4",
+                content,
+                content_type or "application/octet-stream",
+            )
+        }
+        resp = await self._request(
+            "POST",
+            "/internal/footage",
+            files=files,
+            data={"metadata": metadata_json},
+        )
+        return FootageItemDTO.model_validate(resp.json())
+
+    async def get_footage(self, footage_id: str) -> FootageItemDTO:
+        resp = await self._request("GET", f"/internal/footage/{footage_id}")
+        return FootageItemDTO.model_validate(resp.json())
+
+    async def patch_footage(
+        self, footage_id: str, patch: FootageMetadataPatchRequest
+    ) -> FootageItemDTO:
+        resp = await self._request(
+            "PATCH",
+            f"/internal/footage/{footage_id}",
+            json_body=patch.model_dump(mode="json", exclude_unset=True),
+        )
+        return FootageItemDTO.model_validate(resp.json())
+
+    async def search_batch(
+        self, request: FootageBatchSearchRequest
+    ) -> FootageBatchSearchResponse:
+        resp = await self._request(
+            "POST",
+            "/internal/footage/search",
+            json_body=request.model_dump(mode="json"),
+        )
+        return FootageBatchSearchResponse.model_validate(resp.json())
+
+    async def presign(self, request: FootagePresignRequest) -> FootagePresignResponse:
+        resp = await self._request(
+            "POST",
+            "/internal/footage/presign",
+            json_body=request.model_dump(mode="json"),
+        )
+        return FootagePresignResponse.model_validate(resp.json())
+
+
+def get_agent_client() -> AgentServiceClient:
+    return AgentServiceClient(get_settings())
+
+
+def get_footage_client() -> FootageServiceClient:
+    return FootageServiceClient(get_settings())

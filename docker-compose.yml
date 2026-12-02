@@ -1,0 +1,268 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-ai_content}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./infra/postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-ai_content}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - ai-content
+
+  rabbitmq:
+    image: rabbitmq:3-management
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-guest}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-guest}
+    ports:
+      - "${RABBITMQ_PORT:-5672}:5672"
+      - "${RABBITMQ_MGMT_PORT:-15672}:15672"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+    networks:
+      - ai-content
+
+  minio:
+    image: minio/minio:latest
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:-minioadmin}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "mc ready local >/dev/null 2>&1 || curl -sf http://localhost:9000/minio/health/live >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    networks:
+      - ai-content
+
+  minio-init:
+    build:
+      context: .
+      dockerfile: infra/minio/Dockerfile
+    restart: "no"
+    environment:
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT:-http://minio:9000}
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-minioadmin}
+      MINIO_REGION: ${MINIO_REGION:-us-east-1}
+      MINIO_BUCKET_RAW: ${MINIO_BUCKET_RAW:-footage-raw}
+      MINIO_BUCKET_PROXY: ${MINIO_BUCKET_PROXY:-footage-proxy}
+      MINIO_BUCKET_THUMB: ${MINIO_BUCKET_THUMB:-footage-thumb}
+      MINIO_BUCKET_EXPORTS: ${MINIO_BUCKET_EXPORTS:-exports}
+      MOCK_AI_ASSET_URI: ${MOCK_AI_ASSET_URI:-s3://footage-proxy/mock/placeholder.mp4}
+    depends_on:
+      minio:
+        condition: service_healthy
+    networks:
+      - ai-content
+
+  agent-service:
+    build:
+      context: .
+      dockerfile: services/agent-service/Dockerfile
+    restart: unless-stopped
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      DEFAULT_FOOTAGE_LANGUAGE: ${DEFAULT_FOOTAGE_LANGUAGE:-vi}
+      INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:-dev-internal-service-token-change-me}
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://postgres:postgres@postgres:5432/ai_content}
+      CORE_API_URL: ${CORE_API_URL:-http://core-api:8000}
+      AGENT_SERVICE_PORT: ${AGENT_SERVICE_PORT:-8001}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-sk-ant-replace-me}
+      CLAUDE_MODEL: ${CLAUDE_MODEL:-claude-opus-5-5}
+      AGENT_WORKSPACES_ROOT: ${AGENT_WORKSPACES_ROOT:-/data/workspaces}
+      AGENT_MAX_TURNS: ${AGENT_MAX_TURNS:-12}
+    ports:
+      - "${AGENT_SERVICE_PORT:-8001}:8001"
+    volumes:
+      - agent_workspaces:/data/workspaces
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=5)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    networks:
+      - ai-content
+
+  footage-service:
+    build:
+      context: .
+      dockerfile: services/footage-service/Dockerfile
+    restart: unless-stopped
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      DEFAULT_FOOTAGE_LANGUAGE: ${DEFAULT_FOOTAGE_LANGUAGE:-vi}
+      INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:-dev-internal-service-token-change-me}
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://postgres:postgres@postgres:5432/ai_content}
+      RABBITMQ_URL: ${RABBITMQ_URL:-amqp://guest:guest@rabbitmq:5672/}
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT:-http://minio:9000}
+      MINIO_PUBLIC_ENDPOINT: ${MINIO_PUBLIC_ENDPOINT:-http://localhost:9000}
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-minioadmin}
+      MINIO_REGION: ${MINIO_REGION:-us-east-1}
+      MINIO_BUCKET_RAW: ${MINIO_BUCKET_RAW:-footage-raw}
+      MINIO_BUCKET_PROXY: ${MINIO_BUCKET_PROXY:-footage-proxy}
+      MINIO_BUCKET_THUMB: ${MINIO_BUCKET_THUMB:-footage-thumb}
+      MINIO_BUCKET_EXPORTS: ${MINIO_BUCKET_EXPORTS:-exports}
+      FOOTAGE_SERVICE_URL: ${FOOTAGE_SERVICE_URL:-http://footage-service:8002}
+      FOOTAGE_SERVICE_PORT: ${FOOTAGE_SERVICE_PORT:-8002}
+      MOCK_AI_ASSET_URI: ${MOCK_AI_ASSET_URI:-s3://footage-proxy/mock/placeholder.mp4}
+    ports:
+      - "${FOOTAGE_SERVICE_PORT:-8002}:8002"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health', timeout=5)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    networks:
+      - ai-content
+
+  media-worker:
+    build:
+      context: .
+      dockerfile: services/media-worker/Dockerfile
+    restart: unless-stopped
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:-dev-internal-service-token-change-me}
+      RABBITMQ_URL: ${RABBITMQ_URL:-amqp://guest:guest@rabbitmq:5672/}
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT:-http://minio:9000}
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-minioadmin}
+      MINIO_REGION: ${MINIO_REGION:-us-east-1}
+      MINIO_BUCKET_RAW: ${MINIO_BUCKET_RAW:-footage-raw}
+      MINIO_BUCKET_PROXY: ${MINIO_BUCKET_PROXY:-footage-proxy}
+      MINIO_BUCKET_THUMB: ${MINIO_BUCKET_THUMB:-footage-thumb}
+      MINIO_BUCKET_EXPORTS: ${MINIO_BUCKET_EXPORTS:-exports}
+      FOOTAGE_SERVICE_URL: ${FOOTAGE_SERVICE_URL:-http://footage-service:8002}
+      MEDIA_WORKER_PREFETCH: ${MEDIA_WORKER_PREFETCH:-2}
+      MEDIA_WORKER_MAX_RETRIES: ${MEDIA_WORKER_MAX_RETRIES:-3}
+      TEMP_WORK_DIR: ${TEMP_WORK_DIR:-/tmp/media-worker}
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+      footage-service:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import glob, sys; sys.exit(0 if any('media_worker.main' in open(p,'rb').read().decode(errors='ignore') for p in glob.glob('/proc/[0-9]*/cmdline')) else 1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - ai-content
+
+  core-api:
+    build:
+      context: .
+      dockerfile: services/core-api/Dockerfile
+    restart: unless-stopped
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      DEFAULT_FOOTAGE_LANGUAGE: ${DEFAULT_FOOTAGE_LANGUAGE:-vi}
+      INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:-dev-internal-service-token-change-me}
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://postgres:postgres@postgres:5432/ai_content}
+      CORE_API_PORT: ${CORE_API_PORT:-8000}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
+      AGENT_SERVICE_URL: ${AGENT_SERVICE_URL:-http://agent-service:8001}
+      FOOTAGE_SERVICE_URL: ${FOOTAGE_SERVICE_URL:-http://footage-service:8002}
+      MOCK_AI_ASSET_URI: ${MOCK_AI_ASSET_URI:-s3://footage-proxy/mock/placeholder.mp4}
+      MINIO_BUCKET_PROXY: ${MINIO_BUCKET_PROXY:-footage-proxy}
+    ports:
+      - "${CORE_API_PORT:-8000}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      agent-service:
+        condition: service_healthy
+      footage-service:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    networks:
+      - ai-content
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+    restart: unless-stopped
+    environment:
+      VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:8000}
+    ports:
+      - "${WEB_PORT:-5173}:5173"
+    depends_on:
+      core-api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5173').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - ai-content
+
+volumes:
+  postgres_data:
+  rabbitmq_data:
+  minio_data:
+  agent_workspaces:
+
+networks:
+  ai-content:
+    driver: bridge
