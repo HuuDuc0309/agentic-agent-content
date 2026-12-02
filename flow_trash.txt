@@ -1,0 +1,161 @@
+Diagram 1 — Chat với Agent (luồng chính MVP-1)
+
+mermaid
+sequenceDiagram
+    autonumber
+    actor User as Người dùng
+    participant Web as Web App<br/>(apps/web)
+    participant CoreAPI as Core API<br/>(BFF)
+    participant DB as PostgreSQL<br/>(schema core)
+    participant AgentSvc as Agent Service
+    participant AgtDB as PostgreSQL<br/>(schema agent)
+    participant WS as Agent Workspace<br/>(data/agent_content_workspace)
+    participant LLM as Claude CLI +<br/>9router (model VIP)
+
+    User->>Web: Nhập yêu cầu chỉnh kịch bản
+    Web->>CoreAPI: POST /api/projects/{project_id}/chat<br/>{message}
+    CoreAPI->>DB: Query project + topic + current script
+    DB-->>CoreAPI: project(status), topic_config, script vN
+
+    alt project.status = footage_approved hoặc done
+        CoreAPI-->>Web: 409 CONFLICT_STATE_TRANSITION
+    end
+
+    CoreAPI->>DB: Insert user message<br/>(role=user)
+    CoreAPI->>CoreAPI: Dựng AgentChatRequest<br/>(topic_config, params, script vN, recent_messages)
+    CoreAPI->>AgentSvc: POST /internal/agent/projects/{project_id}/chat<br/>X-Internal-Service-Token
+    AgentSvc->>DB: Query agent.sessions theo project_id
+
+    alt Đã có sdk_session_id
+        AgentSvc->>LLM: Resume session (resume=sdk_session_id)
+    else Chưa có
+        AgentSvc->>LLM: Mở session mới
+    end
+
+    AgentSvc->>WS: sync_workspace()<br/>refresh context/, giữ nguyên CLAUDE.md + SKILL.md
+    AgentSvc->>LLM: query(prompt, cwd=workspace, model=VIP,<br/>ANTHROPIC_BASE_URL=9router)
+
+    loop Mỗi vòng tool (max 12 turns)
+        LLM-->>AgentSvc: assistant tool_use (mcp__content_tools__*)
+        AgentSvc-->>Web: SSE agent.tool_start
+        AgentSvc->>CoreAPI: PUT /internal/projects/{id}/script/outline<br/>(hoặc scenes/{scene_id})
+        CoreAPI->>DB: Insert script_versions(version=N+1, status=draft)
+        CoreAPI-->>AgentSvc: ScriptVersionDTO
+        AgentSvc-->>Web: SSE agent.tool_result + agent.script_updated
+        LLM-->>AgentSvc: assistant tool_use (Read/Write/Glob/Grep)
+        Note over AgentSvc: PreToolUse hook chặn path<br/>ngoài workspace → FORBIDDEN_PATH
+        AgentSvc-->>Web: SSE agent.tool_start / agent.tool_result
+    end
+
+    LLM-->>AgentSvc: text_delta + result
+    AgentSvc-->>Web: SSE agent.text_delta (stream)
+    AgentSvc->>AgtDB: Upsert agent.sessions<br/>(sdk_session_id, last_seen_script_version)
+    AgentSvc-->>Web: SSE agent.done<br/>(script_version, sdk_session_id)
+
+    CoreAPI->>DB: Insert assistant message<br/>(content, tool_calls[], script_version_after)
+    CoreAPI-->>Web: SSE agent.done (kèm message_id)
+
+Điểm quan trọng:
+- Agent không ghi DB trực tiếp. Nó gọi 5 MCP tool (set_outline, upsert_scene, delete_scene, reorder_scenes, validate_script) → mỗi lần là 1 script version mới.
+- context/ trong workspace được refresh mỗi lượt; CLAUDE.md + .claude/skills/ của bạn không bao giờ bị ghi đè.
+
+Diagram 2 — Upload & Ingest Footage (bất đồng bộ)
+
+mermaid
+sequenceDiagram
+    autonumber
+    actor User as Người dùng
+    participant Web as Web App
+    participant CoreAPI as Core API
+    participant FootSvc as Footage Service
+    participant FDB as PostgreSQL<br/>(schema footage)
+    participant MQ as RabbitMQ<br/>(media.direct)
+    participant Worker as Media Worker<br/>(FFmpeg)
+    participant MinIO as MinIO (S3)
+
+    User->>Web: Upload file video + metadata
+    Web->>CoreAPI: POST /api/footage<br/>(multipart: file, metadata JSON)
+    CoreAPI->>FootSvc: POST /internal/footage<br/>(multipart, X-Internal-Service-Token)
+    FootSvc->>FDB: Insert footage.items<br/>status=processing
+    FootSvc->>MinIO: Upload raw file<br/>s3://footage-raw/{footage_id}/raw.mp4
+    FootSvc->>MQ: Publish FootageIngestJob<br/>routing_key=footage.ingest
+    FootSvc-->>CoreAPI: FootageItemDTO (status=processing)
+    CoreAPI-->>Web: 202 Accepted
+
+    Note over FootSvc,Worker: Xác nhận publish ≠ xong việc
+
+    Worker->>MQ: Consume footage.ingest<br/>(prefetch=2)
+    Worker->>MinIO: Download raw file
+    Worker->>Worker: ffprobe → duration_s, width, height, orientation
+    Worker->>Worker: ffmpeg → thumbnail.jpg + proxy.mp4
+    Worker->>MinIO: Upload thumb.jpg, proxy.mp4<br/>(s3://footage-thumb, s3://footage-proxy)
+    Worker->>FootSvc: PATCH /internal/footage/{footage_id}/ingest-result<br/>status=ready, duration_s, proxy_s3_key
+    FootSvc->>FDB: Update footage.items → status=ready
+    FootSvc-->>Worker: 200 FootageItemDTO
+
+    alt Lỗi, retry < 3
+        Worker->>MQ: Nack (requeue=true) với x-dead-letter count
+    else Hết retry
+        Worker->>MQ: Nack (requeue=false)<br/>→ DLQ footage.ingest.dlq
+    end
+
+Diagram 3 — Verify Footage & Build Manifest
+
+mermaid
+sequenceDiagram
+    autonumber
+    actor User as Người dùng
+    participant Web as Web App
+    participant CoreAPI as Core API
+    participant DB as PostgreSQL<br/>(schema core)
+    participant FootSvc as Footage Service
+    participant MinIO as MinIO (S3)
+
+    User->>Web: Bấm "Tìm footage cho các scene"
+    Web->>CoreAPI: POST /api/projects/{id}/footage/search-batch
+    CoreAPI->>DB: Load project + current script
+    CoreAPI->>DB: Update project.status<br/>script_approved → footage_review
+    CoreAPI->>FootSvc: POST /internal/footage/search<br/>queries[] từ footage_query của từng scene
+    FootSvc-->>CoreAPI: candidates[] kèm coverage
+    CoreAPI-->>Web: FootageBatchSearchResponse
+
+    loop Mỗi scene
+        User->>Web: Chọn clip cho scene
+        Web->>CoreAPI: PUT /api/projects/{id}/scenes/{scene_id}/selection
+        CoreAPI->>FootSvc: GET /internal/footage/{footage_id}
+        FootSvc-->>CoreAPI: status, duration_s, proxy_key
+        alt status ≠ ready
+            CoreAPI-->>Web: 409 CONFLICT_STATE_TRANSITION
+        else out_s > duration_s
+            CoreAPI-->>Web: 422 OUT_S_EXCEEDS_DURATION
+        else proxy_key thiếu
+            CoreAPI-->>Web: 409 (no proxy_key)
+        end
+        CoreAPI->>DB: Upsert scene_footage<br/>asset_uri=s3://footage-proxy/{proxy_key}
+        CoreAPI-->>Web: SceneFootageDTO
+    end
+
+    User->>Web: Duyệt footage
+    Web->>CoreAPI: POST /api/projects/{id}/footage/approve
+    CoreAPI->>DB: Load selections của current_script_version
+    alt Còn scene chưa chọn clip
+        CoreAPI-->>Web: 409 CONFLICT_STATE_TRANSITION<br/>details[MISSING_FOOTAGE_SELECTION]
+    end
+    CoreAPI->>DB: Insert manifests + update status → footage_approved
+    CoreAPI->>FootSvc: POST /internal/footage/presign<br/>s3_uris[]
+    FootSvc->>MinIO: Tạo presigned GET URL
+    FootSvc-->>CoreAPI: urls{scene_id → http_url}
+    CoreAPI-->>Web: ManifestDTO + playable_urls
+
+Luồng trạng thái project xuyên suốt 3 diagram:
+
+draft → scripting → script_approved → footage_review → footage_approved → done
+        (tạo)      (chat agent)      (approve script)  (search/select)    (approve footage)
+
+---
+
+Kiểm chứng: endpoint lấy từ docs/contracts/MVP-1-CONTRACT.md §2.1–2.4 và routers/*.py; status từ contracts/enums.py; SSE event từ SSEEventType; topology RabbitMQ từ contracts/events.py; tên MCP tool từ agent_service/mcp_tools.py.
+
+Giả định: POST /api/projects tạo project ở status scripting với script_versions v1 (theo contract §1.2). media-worker retry tối đa 3 (MEDIA_WORKER_MAX_RETRIES=3), DLQ là footage.ingest.dlq.
+
+Diagram 2 và 3 chưa có apps/web gọi trực tiếp — web chỉ gọi core-api, không bao giờ đụng footage-service/MinIO/Postgres (đúng contract §3.1).
