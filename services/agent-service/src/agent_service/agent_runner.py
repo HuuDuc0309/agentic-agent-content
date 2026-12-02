@@ -124,6 +124,8 @@ class AgentRunner:
         env_vars: dict[str, str] = {}
         if self._settings.anthropic_api_key:
             env_vars["ANTHROPIC_API_KEY"] = self._settings.anthropic_api_key
+        if self._settings.anthropic_base_url:
+            env_vars["ANTHROPIC_BASE_URL"] = self._settings.anthropic_base_url
 
         return ClaudeAgentOptions(
             cwd=workspace_dir_str,
@@ -151,7 +153,7 @@ class AgentRunner:
         db_session: AsyncSession,
     ) -> AsyncIterator[SSEEvent]:
         workspace_dir = sync_workspace(
-            workspaces_root=self._settings.agent_workspaces_root,
+            workspace_dir=self._settings.agent_workspace_dir,
             project_id=request.project_id,
             topic_id=request.topic_id,
             topic_version=request.topic_version,

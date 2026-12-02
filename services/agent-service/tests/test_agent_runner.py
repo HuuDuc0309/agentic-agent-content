@@ -208,7 +208,7 @@ async def test_agent_runner_resume_fallback_to_fresh_session(
         AgentSession(
             project_id="proj_1",
             sdk_session_id="stale_sess_999",
-            workspace_path=str(test_settings.agent_workspaces_root / "proj_1"),
+            workspace_path=str(test_settings.agent_workspace_dir),
             topic_id="top_1",
             topic_version=2,
             last_seen_script_version=1,

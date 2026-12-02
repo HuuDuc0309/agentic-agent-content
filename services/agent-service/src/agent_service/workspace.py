@@ -27,6 +27,10 @@ def validate_project_id(project_id: str) -> str:
 
 
 def resolve_workspace_dir(workspaces_root: Path, project_id: str) -> Path:
+    """Legacy per-project resolver. Kept for compatibility with existing callers
+    and tests; the running service uses the single shared workspace instead
+    (see ``sync_workspace``). Still validates ``project_id`` so a traversal
+    attempt is rejected before any path is built."""
     validate_project_id(project_id)
     root_resolved = workspaces_root.resolve()
     workspace_dir = (root_resolved / project_id).resolve()
@@ -161,7 +165,7 @@ def update_current_script_mirror(
 
 def sync_workspace(
     *,
-    workspaces_root: Path,
+    workspace_dir: Path,
     project_id: str,
     topic_id: str,
     topic_version: int,
@@ -170,7 +174,21 @@ def sync_workspace(
     current_script_version: int,
     current_script: ScriptDocument,
 ) -> Path:
-    workspace_dir = resolve_workspace_dir(workspaces_root, project_id)
+    """Prepare the single shared workspace for one project turn.
+
+    The user owns this directory and edits it directly, so this function is
+    deliberately non-destructive:
+
+    - ``CLAUDE.md`` and ``.claude/skills/topic-guide/SKILL.md`` are written
+      **only when they do not already exist**, as a first-run bootstrap. Once
+      present they are never touched again — the user's edits persist.
+    - ``context/`` is refreshed every call (it is a read-only mirror of the
+      project currently being worked on, not user content).
+    - ``scratch/`` is created if missing but never cleared.
+    """
+    validate_project_id(project_id)
+    workspace_dir.mkdir(parents=True, exist_ok=True)
+
     skill_dir = workspace_dir / ".claude" / "skills" / "topic-guide"
     context_dir = workspace_dir / "context"
     scratch_dir = workspace_dir / "scratch"
@@ -179,14 +197,20 @@ def sync_workspace(
     context_dir.mkdir(parents=True, exist_ok=True)
     scratch_dir.mkdir(parents=True, exist_ok=True)
 
-    (workspace_dir / "CLAUDE.md").write_text(
-        render_claude_md(project_id, topic_id, topic_version),
-        encoding="utf-8",
-    )
-    (skill_dir / "SKILL.md").write_text(
-        render_topic_skill_md(topic_id, topic_version, topic_config),
-        encoding="utf-8",
-    )
+    claude_md = workspace_dir / "CLAUDE.md"
+    if not claude_md.exists():
+        claude_md.write_text(
+            render_claude_md(project_id, topic_id, topic_version),
+            encoding="utf-8",
+        )
+
+    skill_md = skill_dir / "SKILL.md"
+    if not skill_md.exists():
+        skill_md.write_text(
+            render_topic_skill_md(topic_id, topic_version, topic_config),
+            encoding="utf-8",
+        )
+
     (context_dir / "project_params.json").write_text(
         json.dumps(params.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",

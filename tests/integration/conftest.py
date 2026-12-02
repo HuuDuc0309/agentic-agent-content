@@ -521,7 +521,7 @@ async def integration_harness(
     )
 
     # 2. Settings aligned across all 4 services
-    workspaces_root = tmp_path / "agent_workspaces"
+    workspace_dir = tmp_path / "agent_content_workspace"
     worker_tmp = tmp_path / "media_worker_tmp"
 
     core_settings = CoreSettings(
@@ -538,7 +538,7 @@ async def integration_harness(
         core_api_url="http://core-api.test",
         anthropic_api_key="sk-ant-integration-test",
         claude_model="claude-opus-5-5",
-        agent_workspaces_root=workspaces_root,
+        agent_workspace_dir=workspace_dir,
         agent_max_turns=8,
     )
     footage_settings = FootageSettings(

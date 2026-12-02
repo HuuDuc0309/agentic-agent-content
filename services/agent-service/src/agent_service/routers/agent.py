@@ -40,7 +40,7 @@ async def sync_project_workspace(
 ) -> WorkspaceSyncResponse:
     validate_project_id(project_id)
     workspace_dir = sync_workspace(
-        workspaces_root=settings.agent_workspaces_root,
+        workspace_dir=settings.agent_workspace_dir,
         project_id=project_id,
         topic_id=body.topic_id,
         topic_version=body.topic_version,

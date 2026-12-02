@@ -381,8 +381,8 @@ async def test_mvp1_end_to_end_happy_path(
         "mcp__content_tools__validate_script",
     ]
 
-    # Verify isolated workspace files created by agent-service
-    ws_dir = h.agent_settings.agent_workspaces_root / project_id
+    # Verify the shared workspace was bootstrapped by agent-service
+    ws_dir = h.agent_settings.agent_workspace_dir
     assert (ws_dir / "CLAUDE.md").is_file()
     assert (ws_dir / ".claude" / "skills" / "topic-guide" / "SKILL.md").is_file()
     assert (ws_dir / "context" / "project_params.json").is_file()

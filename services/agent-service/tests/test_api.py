@@ -117,7 +117,7 @@ async def test_workspace_sync_and_chat_sse_endpoints(
         assert sync_resp.status_code == 200
         sync_body = sync_resp.json()
         assert sync_body["project_id"] == "proj_1"
-        assert (test_settings.agent_workspaces_root / "proj_1" / "CLAUDE.md").is_file()
+        assert (test_settings.agent_workspace_dir / "CLAUDE.md").is_file()
 
         # Verify workspace/sync did NOT advance last_seen_script_version
         sess_row = await db_session.get(AgentSession, "proj_1")

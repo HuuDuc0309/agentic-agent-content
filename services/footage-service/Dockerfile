@@ -7,6 +7,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+COPY pyproject.toml /app/pyproject.toml
 COPY packages/contracts /app/packages/contracts
 COPY services/footage-service /app/services/footage-service
 

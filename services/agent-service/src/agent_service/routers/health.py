@@ -28,6 +28,6 @@ async def health_check(
         details={
             "database": db_status,
             "model": settings.claude_model,
-            "workspaces_root": str(settings.agent_workspaces_root),
+            "workspace_dir": str(settings.agent_workspace_dir),
         },
     )

@@ -41,19 +41,26 @@ services:
       - ai-content
 
   minio:
-    image: minio/minio:latest
+    # Upstream `minio/minio` was removed from Docker Hub; `bitnamilegacy/minio`
+    # is the official Bitnami mirror and ships the same MinIO server binary.
+    image: bitnamilegacy/minio:latest
     restart: unless-stopped
+    # Run as root: the Bitnami image defaults to uid 1001, which cannot write to
+    # the mounted named volume on Docker Desktop's Linux VM.
+    user: "0:0"
+    entrypoint: ["/opt/bitnami/minio/bin/minio"]
     command: server /data --console-address ":9001"
     environment:
       MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:-minioadmin}
       MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:-minioadmin}
+      MINIO_BROWSER: "on"
     ports:
       - "9000:9000"
       - "9001:9001"
     volumes:
       - minio_data:/data
     healthcheck:
-      test: ["CMD-SHELL", "mc ready local >/dev/null 2>&1 || curl -sf http://localhost:9000/minio/health/live >/dev/null"]
+      test: ["CMD-SHELL", "curl -sf http://localhost:9000/minio/health/live >/dev/null || wget -q -O- http://localhost:9000/minio/health/live >/dev/null"]
       interval: 5s
       timeout: 5s
       retries: 12
@@ -95,14 +102,19 @@ services:
       DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://postgres:postgres@postgres:5432/ai_content}
       CORE_API_URL: ${CORE_API_URL:-http://core-api:8000}
       AGENT_SERVICE_PORT: ${AGENT_SERVICE_PORT:-8001}
-      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-sk-ant-replace-me}
-      CLAUDE_MODEL: ${CLAUDE_MODEL:-claude-opus-5-5}
-      AGENT_WORKSPACES_ROOT: ${AGENT_WORKSPACES_ROOT:-/data/workspaces}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      ANTHROPIC_BASE_URL: ${ANTHROPIC_BASE_URL:-http://160.187.229.104:20128/v1}
+      CLAUDE_MODEL: ${CLAUDE_MODEL:-VIP}
+      AGENT_WORKSPACE_DIR: ${AGENT_WORKSPACE_DIR:-/data/agent_content_workspace}
       AGENT_MAX_TURNS: ${AGENT_MAX_TURNS:-12}
     ports:
       - "${AGENT_SERVICE_PORT:-8001}:8001"
     volumes:
-      - agent_workspaces:/data/workspaces
+      # ONE shared agent workspace, bind-mounted into the repo so it is visible
+      # and editable from the IDE. You own data/agent_content_workspace/ and edit
+      # CLAUDE.md, .claude/skills/, scratch/ directly; the service only refreshes
+      # context/ per project. `data/` is gitignored, so nothing here is committed.
+      - ./data/agent_content_workspace:/data/agent_content_workspace
     depends_on:
       postgres:
         condition: service_healthy
@@ -261,7 +273,6 @@ volumes:
   postgres_data:
   rabbitmq_data:
   minio_data:
-  agent_workspaces:
 
 networks:
   ai-content:

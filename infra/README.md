@@ -27,14 +27,14 @@ This directory contains the local orchestration, database initialization, and ob
 4. **Public BFF**: `core-api` (waits for `postgres`, `agent-service`, `footage-service`, `minio-init`)
 5. **Frontend**: `web` (waits for `core-api`)
 
-## Named Volumes
+## Volumes & Bind Mounts
 
 | Volume | Mounted Path | Owner Service | Notes |
 |---|---|---|---|
 | `postgres_data` | `/var/lib/postgresql/data` | `postgres` | Persists `ai_content` database and `core`/`agent`/`footage` schemas |
 | `rabbitmq_data` | `/var/lib/rabbitmq` | `rabbitmq` | Persists queues, exchanges, and durable messages |
 | `minio_data` | `/data` | `minio` | Persists S3 buckets and uploaded media objects |
-| `agent_workspaces` | `/data/workspaces` | `agent-service` | Sandboxed per-project agent workspaces (`/data/workspaces/{project_id}`) |
+| `agent_content_workspace` | `/data/agent_content_workspace` | `agent-service` | **Bind mount**, not a named volume: `./data/agent_content_workspace` in the repo → `/data/agent_content_workspace`. One shared workspace the user edits directly. `data/` is gitignored. |
 
 ## Initialization Scripts
 

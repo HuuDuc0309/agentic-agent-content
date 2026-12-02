@@ -50,7 +50,7 @@ def test_settings(tmp_path: Path) -> Settings:
         core_api_url="http://core-api.test",
         anthropic_api_key="sk-ant-test",
         claude_model="claude-opus-5-5",
-        agent_workspaces_root=tmp_path / "workspaces",
+        agent_workspace_dir=tmp_path / "agent_content_workspace",
         agent_max_turns=6,
     )
 

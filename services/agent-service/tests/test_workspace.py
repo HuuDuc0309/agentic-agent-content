@@ -16,13 +16,13 @@ from .conftest import make_project_params, make_script, make_topic_config
 
 
 def test_sync_workspace_creates_expected_structure(tmp_path: Path):
-    workspaces_root = tmp_path / "workspaces"
+    workspace_dir = tmp_path / "agent_content_workspace"
     script = make_script()
     params = make_project_params()
     topic_config = make_topic_config()
 
     ws = sync_workspace(
-        workspaces_root=workspaces_root,
+        workspace_dir=workspace_dir,
         project_id="proj_abc-1",
         topic_id="top_tech",
         topic_version=3,
@@ -32,7 +32,7 @@ def test_sync_workspace_creates_expected_structure(tmp_path: Path):
         current_script=script,
     )
 
-    assert ws == (workspaces_root / "proj_abc-1").resolve()
+    assert ws == workspace_dir.resolve()
     assert (ws / "CLAUDE.md").is_file()
     assert (ws / "scratch").is_dir()
 
@@ -54,8 +54,47 @@ def test_sync_workspace_creates_expected_structure(tmp_path: Path):
     assert len(script_data["scenes"]) == 1
 
 
+def test_sync_workspace_preserves_user_edits(tmp_path: Path):
+    """User owns CLAUDE.md and SKILL.md; sync must never overwrite them."""
+    workspace_dir = tmp_path / "agent_content_workspace"
+    script = make_script()
+    params = make_project_params()
+    topic_config = make_topic_config()
+
+    ws = sync_workspace(
+        workspace_dir=workspace_dir,
+        project_id="proj_1",
+        topic_id="top_tech",
+        topic_version=1,
+        topic_config=topic_config,
+        params=params,
+        current_script_version=1,
+        current_script=script,
+    )
+    (ws / "CLAUDE.md").write_text("# MY CUSTOM AGENT INSTRUCTIONS\n", encoding="utf-8")
+    skill_md = ws / ".claude" / "skills" / "topic-guide" / "SKILL.md"
+    skill_md.write_text("---\nname: my-custom\n---\n", encoding="utf-8")
+
+    sync_workspace(
+        workspace_dir=workspace_dir,
+        project_id="proj_2",
+        topic_id="top_other",
+        topic_version=9,
+        topic_config=topic_config,
+        params=params,
+        current_script_version=2,
+        current_script=make_script(hook="hook 2"),
+    )
+
+    assert "MY CUSTOM AGENT INSTRUCTIONS" in (ws / "CLAUDE.md").read_text(encoding="utf-8")
+    assert "my-custom" in skill_md.read_text(encoding="utf-8")
+    # context/ is still refreshed to the currently-worked project
+    mirror = json.loads((ws / "context" / "current_script.json").read_text(encoding="utf-8"))
+    assert mirror["hook"] == "hook 2"
+
+
 def test_update_current_script_mirror(tmp_path: Path):
-    ws = tmp_path / "workspaces" / "proj_1"
+    ws = tmp_path / "agent_content_workspace"
     updated = make_script(hook="Hook mới")
     update_current_script_mirror(ws, 5, updated)
 

@@ -10,6 +10,7 @@ WORKDIR /app
 RUN groupadd --system appuser && useradd --system --gid appuser --create-home appuser \
     && mkdir -p /data/workspaces
 
+COPY pyproject.toml /app/pyproject.toml
 COPY packages/contracts /app/packages/contracts
 COPY services/agent-service /app/services/agent-service
 

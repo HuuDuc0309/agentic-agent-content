@@ -114,8 +114,8 @@ Mọi route `/internal/*` bắt buộc kiểm tra `X-Internal-Service-Token`.
    - Bắt buộc truyền header `X-Internal-Service-Token: <INTERNAL_SERVICE_TOKEN>`.
    - Mọi endpoint `/internal/*` (kể cả callback từ `media-worker` tới `footage-service`) phải verify bằng `hmac.compare_digest`. Thiếu hoặc sai → `401 UNAUTHORIZED_INTERNAL`.
 3. **Agent Sandbox Security (`agent-service`):**
-   - `cwd = /data/workspaces/{project_id}`. Tắt `Bash`, `WebSearch`, `WebFetch`.
-   - `PreToolUse` hook chặn mọi path giải mã ra ngoài `/data/workspaces/{project_id}` → trả `FORBIDDEN_PATH`.
+   - `cwd = AGENT_WORKSPACE_DIR` (mặc định `/data/agent_content_workspace`) — **một workspace dùng chung duy nhất**, không theo `project_id`/`topic_id`. User sở hữu và tự chỉnh `CLAUDE.md`, `.claude/skills/`, `scratch/`; service chỉ refresh `context/` theo project đang làm việc và không bao giờ ghi đè file user đã có. Tắt `Bash`, `WebSearch`, `WebFetch`.
+   - `PreToolUse` hook chặn mọi path giải mã ra ngoài `AGENT_WORKSPACE_DIR` → trả `FORBIDDEN_PATH`.
    - Agent chỉ sửa DB kịch bản qua 5 MCP tools gọi `core-api`.
 
 ---

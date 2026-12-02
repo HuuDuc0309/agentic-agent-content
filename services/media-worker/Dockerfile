@@ -13,6 +13,7 @@ WORKDIR /app
 
 RUN mkdir -p /tmp/media-worker
 
+COPY pyproject.toml /app/pyproject.toml
 COPY packages/contracts /app/packages/contracts
 COPY services/media-worker /app/services/media-worker
 
