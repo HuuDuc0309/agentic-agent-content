@@ -1,6 +1,8 @@
 import logging
+import re
 import uuid
 from contextvars import ContextVar
+from typing import Any
 
 from contracts.enums import ErrorCode
 from contracts.errors import ErrorDetail, make_error_response
@@ -14,6 +16,41 @@ logger = logging.getLogger(__name__)
 
 SERVICE_NAME = "core-api"
 request_id_ctx: ContextVar[str] = ContextVar("request_id", default="")
+
+# Request body keys that carry a SceneVisualQueryV2 and must report enum
+# failures in the MVP-2-CONTRACT §4 shape (field / ENUM / allowed list).
+_V2_QUERY_FIELDS = frozenset({"footage_query", "query"})
+_ENUM_ALLOWED_RE = re.compile(r"'([^']+)'")
+
+
+def _enum_allowed(err: dict[str, Any]) -> list[str]:
+    ctx = err.get("ctx") or {}
+    expected = ctx.get("expected")
+    if isinstance(expected, str):
+        allowed = _ENUM_ALLOWED_RE.findall(expected)
+        if allowed:
+            return allowed
+    return _ENUM_ALLOWED_RE.findall(str(err.get("msg", "")))
+
+
+def _validation_error_detail(err: dict[str, Any]) -> ErrorDetail:
+    """Map a Pydantic error onto `ErrorDetail`, using the §4 shape for v0.2 enum failures."""
+    loc = [str(part) for part in err.get("loc", ())]
+    field = ".".join(part for part in loc if part not in ("body", "query", "path"))
+    err_type = str(err.get("type", "validation_error"))
+    message = str(err.get("msg", ""))
+
+    if err_type == "enum" and _V2_QUERY_FIELDS.intersection(loc):
+        return ErrorDetail(
+            field=field,
+            reason="ENUM",
+            extra={"message": message, "allowed": _enum_allowed(err)},
+        )
+    return ErrorDetail(field=field, reason=err_type, extra={"msg": message})
+
+
+def validation_error_details(errors: list[dict[str, Any]]) -> list[ErrorDetail]:
+    return [_validation_error_detail(err) for err in errors]
 
 
 def get_request_id(request: Request | None = None) -> str:
@@ -90,14 +127,7 @@ def register_exception_handlers(app: FastAPI) -> None:
     async def handle_request_validation(
         request: Request, exc: RequestValidationError
     ) -> JSONResponse:
-        details = [
-            ErrorDetail(
-                field=".".join(str(part) for part in err.get("loc", [])),
-                reason=str(err.get("type", "validation_error")),
-                extra={"msg": str(err.get("msg", ""))},
-            )
-            for err in exc.errors()
-        ]
+        details = validation_error_details(list(exc.errors()))
         return _error_json_response(
             status_code=422,
             code=ErrorCode.VALIDATION_ERROR,
@@ -110,14 +140,7 @@ def register_exception_handlers(app: FastAPI) -> None:
     async def handle_pydantic_validation(
         request: Request, exc: ValidationError
     ) -> JSONResponse:
-        details = [
-            ErrorDetail(
-                field=".".join(str(part) for part in err.get("loc", [])),
-                reason=str(err.get("type", "validation_error")),
-                extra={"msg": str(err.get("msg", ""))},
-            )
-            for err in exc.errors()
-        ]
+        details = validation_error_details(list(exc.errors()))
         return _error_json_response(
             status_code=422,
             code=ErrorCode.VALIDATION_ERROR,

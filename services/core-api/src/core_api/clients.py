@@ -5,6 +5,8 @@ from typing import Any
 import httpx
 from contracts.api import (
     AgentChatRequest,
+    CanonicalizeRequest,
+    CanonicalizeResponse,
     FootageBatchSearchRequest,
     FootageBatchSearchResponse,
     FootageItemDTO,
@@ -12,9 +14,21 @@ from contracts.api import (
     FootageMetadataPatchRequest,
     FootagePresignRequest,
     FootagePresignResponse,
+    ReindexRunDTO,
+    ReindexScope,
+    SearchBatchV2Request,
+    SearchBatchV2Response,
 )
-from contracts.enums import ErrorCode, FootageStatus, Orientation
+from contracts.enums import (
+    ErrorCode,
+    FootageStatus,
+    IndexStatus,
+    MoodType,
+    Orientation,
+    ShotType,
+)
 from contracts.errors import ErrorDetail, ErrorResponse
+from contracts.models import FootageDescriptorV2
 
 from core_api.config import Settings, get_settings
 from core_api.errors import AppError, get_request_id
@@ -181,6 +195,13 @@ class FootageServiceClient:
         *,
         status: FootageStatus | None = None,
         orientation: Orientation | None = None,
+        index_status: IndexStatus | None = None,
+        needs_review: bool | None = None,
+        metadata_suspect: bool | None = None,
+        completeness_lt: int | None = None,
+        shot_type: ShotType | None = None,
+        mood: MoodType | None = None,
+        topic_tag: str | None = None,
         limit: int = 50,
         offset: int = 0,
     ) -> FootageListResponse:
@@ -189,6 +210,20 @@ class FootageServiceClient:
             params["status"] = status.value
         if orientation is not None:
             params["orientation"] = orientation.value
+        if index_status is not None:
+            params["index_status"] = index_status.value
+        if needs_review is not None:
+            params["needs_review"] = str(needs_review).lower()
+        if metadata_suspect is not None:
+            params["metadata_suspect"] = str(metadata_suspect).lower()
+        if completeness_lt is not None:
+            params["completeness_lt"] = completeness_lt
+        if shot_type is not None:
+            params["shot_type"] = shot_type.value
+        if mood is not None:
+            params["mood"] = mood.value
+        if topic_tag is not None:
+            params["topic_tag"] = topic_tag
         resp = await self._request("GET", "/internal/footage", params=params)
         return FootageListResponse.model_validate(resp.json())
 
@@ -239,6 +274,16 @@ class FootageServiceClient:
         )
         return FootageBatchSearchResponse.model_validate(resp.json())
 
+    async def search_batch_v2(
+        self, request: SearchBatchV2Request
+    ) -> SearchBatchV2Response:
+        resp = await self._request(
+            "POST",
+            "/internal/footage/search_batch",
+            json_body=request.model_dump(mode="json"),
+        )
+        return SearchBatchV2Response.model_validate(resp.json())
+
     async def presign(self, request: FootagePresignRequest) -> FootagePresignResponse:
         resp = await self._request(
             "POST",
@@ -246,6 +291,42 @@ class FootageServiceClient:
             json_body=request.model_dump(mode="json"),
         )
         return FootagePresignResponse.model_validate(resp.json())
+
+    async def get_descriptor(self, footage_id: str) -> FootageDescriptorV2:
+        resp = await self._request("GET", f"/internal/footage/{footage_id}/descriptor")
+        return FootageDescriptorV2.model_validate(resp.json())
+
+    async def put_descriptor(
+        self, footage_id: str, descriptor: FootageDescriptorV2
+    ) -> FootageItemDTO:
+        resp = await self._request(
+            "PUT",
+            f"/internal/footage/{footage_id}/descriptor",
+            json_body=descriptor.model_dump(mode="json"),
+        )
+        return FootageItemDTO.model_validate(resp.json())
+
+    async def canonicalize(
+        self, footage_id: str, request: CanonicalizeRequest
+    ) -> CanonicalizeResponse:
+        resp = await self._request(
+            "POST",
+            f"/internal/footage/{footage_id}/canonicalize",
+            json_body=request.model_dump(mode="json"),
+        )
+        return CanonicalizeResponse.model_validate(resp.json())
+
+    async def trigger_reindex(self, scope: ReindexScope) -> ReindexRunDTO:
+        resp = await self._request(
+            "POST",
+            "/internal/footage/reindex",
+            json_body=scope.model_dump(mode="json"),
+        )
+        return ReindexRunDTO.model_validate(resp.json())
+
+    async def get_reindex_run(self, run_id: str) -> ReindexRunDTO:
+        resp = await self._request("GET", f"/internal/footage/reindex/{run_id}")
+        return ReindexRunDTO.model_validate(resp.json())
 
 
 def get_agent_client() -> AgentServiceClient:

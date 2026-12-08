@@ -5,6 +5,8 @@ from typing import Any
 import pytest
 from contracts.api import (
     AgentChatRequest,
+    CanonicalizeRequest,
+    CanonicalizeResponse,
     FootageBatchSearchRequest,
     FootageBatchSearchResponse,
     FootageCandidate,
@@ -13,11 +15,21 @@ from contracts.api import (
     FootageMetadataPatchRequest,
     FootagePresignRequest,
     FootagePresignResponse,
+    ReindexRunDTO,
+    ReindexScope,
     SceneSearchResult,
+    SearchBatchV2Request,
+    SearchBatchV2Response,
 )
 from contracts.enums import ErrorCode, FootageStatus, Orientation, SelectionSource
-from contracts.models import FootageMetadataV0
+from contracts.models import (
+    CanonicalText,
+    FootageDescriptorV2,
+    FootageMetadataV0,
+    OriginalText,
+)
 from httpx import ASGITransport, AsyncClient
+from pydantic import TypeAdapter
 from sqlalchemy import event
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
@@ -34,6 +46,20 @@ from core_api.main import create_app
 from core_api.models import Base
 
 TEST_INTERNAL_TOKEN = "test-internal-token-123"
+
+_FOOTAGE_PAYLOAD = TypeAdapter(FootageDescriptorV2 | FootageMetadataV0)
+
+
+def _metadata_from_payload(payload: FootageDescriptorV2 | FootageMetadataV0) -> FootageMetadataV0:
+    if isinstance(payload, FootageMetadataV0):
+        return payload
+    original = payload.original
+    return FootageMetadataV0(
+        title=original.title,
+        description=original.visual or original.title,
+        summary=original.summary,
+        tags=original.keywords,
+    )
 
 
 class FakeAgentClient:
@@ -96,21 +122,76 @@ class FakeFootageClient:
         }
         self.presign_calls: list[FootagePresignRequest] = []
         self.search_calls: list[FootageBatchSearchRequest] = []
+        self.search_batch_v2_calls: list[SearchBatchV2Request] = []
+        self.fail_search_batch_v2 = False
         self.last_upload: dict[str, Any] | None = None
+        self.last_list_params: dict[str, Any] | None = None
+        self.last_descriptor_put: tuple[str, FootageDescriptorV2] | None = None
+        self.reindex_runs: dict[str, ReindexRunDTO] = {}
 
     async def list_footage(
         self,
         *,
         status: FootageStatus | None = None,
         orientation: Orientation | None = None,
+        index_status: Any = None,
+        needs_review: bool | None = None,
+        metadata_suspect: bool | None = None,
+        completeness_lt: int | None = None,
+        shot_type: Any = None,
+        mood: Any = None,
+        topic_tag: str | None = None,
         limit: int = 50,
         offset: int = 0,
     ) -> FootageListResponse:
+        self.last_list_params = {
+            "status": status,
+            "orientation": orientation,
+            "index_status": index_status,
+            "needs_review": needs_review,
+            "metadata_suspect": metadata_suspect,
+            "completeness_lt": completeness_lt,
+            "shot_type": shot_type,
+            "mood": mood,
+            "topic_tag": topic_tag,
+            "limit": limit,
+            "offset": offset,
+        }
         items = list(self.items.values())
         if status is not None:
             items = [i for i in items if i.status == status]
         if orientation is not None:
             items = [i for i in items if i.orientation == orientation]
+        if index_status is not None:
+            items = [i for i in items if i.index_status == index_status]
+        if needs_review is not None:
+            items = [i for i in items if i.needs_review is needs_review]
+        if metadata_suspect is not None:
+            items = [i for i in items if i.metadata_suspect is metadata_suspect]
+        if completeness_lt is not None:
+            items = [
+                i
+                for i in items
+                if i.completeness is not None and i.completeness < completeness_lt
+            ]
+        if shot_type is not None:
+            items = [
+                i
+                for i in items
+                if i.descriptor is not None and i.descriptor.shot_type == shot_type
+            ]
+        if mood is not None:
+            items = [
+                i
+                for i in items
+                if i.descriptor is not None and i.descriptor.mood == mood
+            ]
+        if topic_tag is not None:
+            items = [
+                i
+                for i in items
+                if i.descriptor is not None and topic_tag in i.descriptor.topic_tags
+            ]
         sliced = items[offset : offset + limit]
         return FootageListResponse(items=sliced, total=len(items))
 
@@ -122,18 +203,20 @@ class FakeFootageClient:
         content_type: str | None,
         metadata_json: str,
     ) -> FootageItemDTO:
+        payload = _FOOTAGE_PAYLOAD.validate_json(metadata_json)
         self.last_upload = {
             "filename": filename,
             "size": len(content),
             "content_type": content_type,
             "metadata_json": metadata_json,
+            "payload_type": type(payload).__name__,
         }
-        meta = FootageMetadataV0.model_validate_json(metadata_json)
         item = FootageItemDTO(
             id="ft_uploaded_1",
             status=FootageStatus.PROCESSING,
             raw_key="ft_uploaded_1/raw.mp4",
-            metadata=meta,
+            metadata=_metadata_from_payload(payload),
+            descriptor=payload if isinstance(payload, FootageDescriptorV2) else None,
             created_at=datetime.now(UTC),
         )
         self.items[item.id] = item
@@ -193,6 +276,16 @@ class FakeFootageClient:
         ]
         return FootageBatchSearchResponse(results=results)
 
+    async def search_batch_v2(self, request: SearchBatchV2Request) -> SearchBatchV2Response:
+        if self.fail_search_batch_v2:
+            raise AppError(
+                code=ErrorCode.UPSTREAM_UNAVAILABLE,
+                status_code=503,
+                message="footage-service search_batch unavailable.",
+            )
+        self.search_batch_v2_calls.append(request)
+        return SearchBatchV2Response(results=[], accepted=request.async_prefetch)
+
     async def presign(self, request: FootagePresignRequest) -> FootagePresignResponse:
         self.presign_calls.append(request)
         urls = {
@@ -200,6 +293,75 @@ class FakeFootageClient:
             for uri in request.s3_uris
         }
         return FootagePresignResponse(urls=urls)
+
+    async def get_descriptor(self, footage_id: str) -> FootageDescriptorV2:
+        item = await self.get_footage(footage_id)
+        if item.descriptor is not None:
+            return item.descriptor
+        return FootageDescriptorV2(
+            canonical=CanonicalText(
+                visual=item.metadata.description,
+                subjects=[],
+                actions=[],
+                setting="",
+                keywords=item.metadata.tags or ["clip", "footage"],
+            ),
+            original=OriginalText(
+                lang="vi",
+                title=item.metadata.title,
+                visual=item.metadata.description,
+                summary=item.metadata.summary,
+                keywords=item.metadata.tags,
+            ),
+        )
+
+    async def put_descriptor(
+        self, footage_id: str, descriptor: FootageDescriptorV2
+    ) -> FootageItemDTO:
+        item = await self.get_footage(footage_id)
+        self.last_descriptor_put = (footage_id, descriptor)
+        updated = item.model_copy(update={"descriptor": descriptor})
+        self.items[footage_id] = updated
+        return updated
+
+    async def canonicalize(
+        self, footage_id: str, request: CanonicalizeRequest
+    ) -> CanonicalizeResponse:
+        await self.get_footage(footage_id)
+        original = request.original
+        return CanonicalizeResponse(
+            canonical=CanonicalText(
+                visual=original.visual or f"{original.title} clip footage placeholder",
+                subjects=[],
+                actions=[],
+                setting="",
+                keywords=original.keywords or ["clip", "footage"],
+            ),
+            canonical_source="auto_translated",
+            warnings=[],
+        )
+
+    async def trigger_reindex(self, scope: ReindexScope) -> ReindexRunDTO:
+        run = ReindexRunDTO(
+            run_id=f"ridx_{len(self.reindex_runs) + 1}",
+            scope=scope.model_dump(mode="json"),
+            total=len(self.items),
+            done=0,
+            failed=0,
+            started_at=datetime.now(UTC),
+        )
+        self.reindex_runs[run.run_id] = run
+        return run
+
+    async def get_reindex_run(self, run_id: str) -> ReindexRunDTO:
+        run = self.reindex_runs.get(run_id)
+        if run is None:
+            raise AppError(
+                code=ErrorCode.NOT_FOUND,
+                status_code=404,
+                message=f"Reindex run '{run_id}' not found.",
+            )
+        return run
 
 
 @pytest.fixture

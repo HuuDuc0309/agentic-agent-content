@@ -1,3 +1,6 @@
+import logging
+from typing import Any
+
 from contracts.api import (
     AgentContextResponse,
     MessageDTO,
@@ -9,6 +12,9 @@ from contracts.api import (
     ScriptValidateRequest,
     ScriptValidationResult,
     ScriptVersionDTO,
+    SearchBatchV2Request,
+    SearchContext,
+    SearchRequest,
     ToolCallRecord,
     ValidationIssue,
 )
@@ -20,17 +26,24 @@ from contracts.enums import (
     can_transition_project,
 )
 from contracts.errors import ErrorDetail
+from contracts.footage_utils import (
+    parse_search_profile,
+    upgrade_query_v0_to_v2,
+    validate_footage_query,
+)
 from contracts.models import (
     FootageQueryV0,
     ProjectParams,
     SceneItem,
+    SceneVisualQueryV2,
     ScriptDocument,
     TopicConfig,
 )
+from pydantic import BaseModel, ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core_api.errors import AppError
+from core_api.errors import AppError, validation_error_details
 from core_api.models import (
     MessageModel,
     ProjectModel,
@@ -45,6 +58,116 @@ from core_api.services.projects import (
     to_script_version_dto,
 )
 from core_api.services.topics import get_topic_at_version
+
+logger = logging.getLogger(__name__)
+
+
+def _is_v2_query(scene: SceneItem) -> bool:
+    query = scene.footage_query
+    return isinstance(query, SceneVisualQueryV2) or getattr(
+        query, "schema_version", None
+    ) == "0.2"
+
+
+def _validation_issue_to_detail(issue: dict[str, Any], path_prefix: str) -> ErrorDetail:
+    """Map a `validate_footage_query` issue to the MVP-2-CONTRACT §4 error shape."""
+    raw_path = str(issue.get("path", ""))
+    extra: dict[str, Any] = {"message": issue.get("message", "")}
+    if issue.get("allowed") is not None:
+        extra["allowed"] = issue["allowed"]
+    return ErrorDetail(
+        field=f"{path_prefix}.{raw_path}" if raw_path else path_prefix,
+        reason=str(issue.get("code", "VALIDATION_ERROR")),
+        extra=extra,
+    )
+
+
+def _validate_scene_query(scene: SceneItem) -> dict[str, Any]:
+    """Run the shared v0.2 validator on a scene's footage query."""
+    return validate_footage_query(scene.footage_query)
+
+
+def _ensure_scene_query_valid(scene: SceneItem, *, path_prefix: str) -> None:
+    if not _is_v2_query(scene):
+        return
+    report = _validate_scene_query(scene)
+    if report["valid"]:
+        return
+    details = [_validation_issue_to_detail(e, path_prefix) for e in report["errors"]]
+    raise AppError(
+        code=ErrorCode.VALIDATION_ERROR,
+        status_code=422,
+        message="SceneVisualQueryV2 validation failed",
+        details=details,
+    )
+
+
+class LenientSceneItem(BaseModel):
+    """Scene body that keeps a malformed v0.2 query for service-side reporting."""
+
+    model_config = {"extra": "allow"}
+
+    scene_id: str
+    order: int
+    role: str = ""
+    narration: str
+    on_screen_text: str = ""
+    est_duration_s: float
+    footage_query: dict[str, Any] | SceneVisualQueryV2 | FootageQueryV0
+    notes: str = ""
+
+
+class LenientScriptDocument(BaseModel):
+    model_config = {"extra": "allow"}
+
+    schema_version: str = "0.2"
+    hook: str = ""
+    caption: str = ""
+    cta: str = ""
+    scenes: list[LenientSceneItem] = []
+
+
+class LenientScriptSaveRequest(BaseModel):
+    data: LenientScriptDocument
+
+
+def _ensure_script_queries_valid(data: dict[str, Any]) -> ScriptDocument:
+    """Validate a raw script document, reporting v0.2 query schema failures in the §4 shape.
+
+    Only schema-level problems (invalid enums, bounds) block a save; lint issues
+    such as `NOT_ENGLISH` stay advisory and are surfaced by `validate_script`
+    instead, so editors can keep imperfect drafts. The document is re-validated
+    against the contract before it is stored.
+    """
+    details: list[ErrorDetail] = []
+    for idx, raw_scene in enumerate(data.get("scenes", [])):
+        raw_query = raw_scene.get("footage_query") if isinstance(raw_scene, dict) else None
+        if not isinstance(raw_query, dict) or raw_query.get("schema_version") != "0.2":
+            continue
+        try:
+            SceneItem.model_validate(raw_scene)
+        except ValidationError as exc:
+            for detail in validation_error_details(list(exc.errors())):
+                field = detail.field or ""
+                if field and not field.startswith("scenes["):
+                    field = f"scenes[{idx}].{field}"
+                details.append(detail.model_copy(update={"field": field}))
+    if details:
+        raise AppError(
+            code=ErrorCode.VALIDATION_ERROR,
+            status_code=422,
+            message="SceneVisualQueryV2 validation failed",
+            details=details,
+        )
+    try:
+        return ScriptDocument.model_validate(data)
+    except ValidationError as exc:
+        raise AppError(
+            code=ErrorCode.VALIDATION_ERROR,
+            status_code=422,
+            message="Script validation failed.",
+            details=validation_error_details(list(exc.errors())),
+        ) from exc
 
 
 def _ensure_script_mutable(project: ProjectModel) -> None:
@@ -198,6 +321,26 @@ def validate_script_document(
                 )
             )
 
+        if _is_v2_query(scene):
+            report = _validate_scene_query(scene)
+            for issue in report["errors"]:
+                has_hard_error = True
+                issues.append(
+                    ValidationIssue(
+                        path=f"scenes[{idx}].footage_query.{issue.get('path', '')}".rstrip("."),
+                        code=str(issue.get("code", "VALIDATION_ERROR")),
+                        message=str(issue.get("message", "")),
+                    )
+                )
+            for issue in report["warnings"]:
+                issues.append(
+                    ValidationIssue(
+                        path=f"scenes[{idx}].footage_query.{issue.get('path', '')}".rstrip("."),
+                        code=str(issue.get("code", "WARNING")),
+                        message=str(issue.get("message", "")),
+                    )
+                )
+
     if scene_count > 0 and params.target_duration_s > 0:
         diff = abs(total_est_duration_s - params.target_duration_s)
         if diff > params.target_duration_s * 0.25:
@@ -231,17 +374,91 @@ async def get_current_script(
 async def save_script(
     session: AsyncSession,
     project_id: str,
-    req: ScriptSaveRequest,
+    req: ScriptSaveRequest | LenientScriptSaveRequest,
     created_by: str,
 ) -> ScriptVersionDTO:
     project = await get_project_model(session, project_id)
     _ensure_script_mutable(project)
-    new_row = await _create_next_script_version(session, project, req.data, created_by)
+    script_doc = _ensure_script_queries_valid(req.data.model_dump(mode="json"))
+    new_row = await _create_next_script_version(session, project, script_doc, created_by)
     return to_script_version_dto(new_row)
 
 
+_FOOTAGE_CLIENT_UNSET: Any = object()
+
+
+def build_prefetch_request(
+    project: ProjectModel,
+    script_doc: ScriptDocument,
+    topic_config: TopicConfig,
+) -> SearchBatchV2Request:
+    """Build an async `profile="verify"` prefetch batch for every scene (TDD §10.6)."""
+    profile = parse_search_profile(topic_config)
+    common_filters: dict[str, Any] = {}
+    if profile.boost_topic_tags:
+        common_filters["topic_tags"] = list(profile.boost_topic_tags)
+    if profile.default_shot_types:
+        common_filters["shot_types"] = list(profile.default_shot_types)
+
+    requests: list[SearchRequest] = []
+    for scene in script_doc.scenes:
+        if isinstance(scene.footage_query, SceneVisualQueryV2):
+            query = scene.footage_query
+        else:
+            # v0.1 scenes are upgraded in memory so v0.2 engines can search them.
+            query = upgrade_query_v0_to_v2(scene.footage_query)
+        filters = dict(common_filters)
+        if query.orientation is not None:
+            filters["orientation"] = query.orientation
+        requests.append(
+            SearchRequest(
+                mode="structured",
+                query=query,
+                context=SearchContext(
+                    project_id=project.id,
+                    scene_id=scene.scene_id,
+                    topic_id=project.topic_id,
+                    narration=scene.narration,
+                    est_duration_s=scene.est_duration_s,
+                ),
+                filters=filters,
+                profile="verify",
+            )
+        )
+
+    return SearchBatchV2Request(
+        requests=requests,
+        assign=True,
+        async_prefetch=True,
+        project_id=project.id,
+        script_version=project.current_script_version,
+    )
+
+
+async def trigger_project_prefetch(
+    project: ProjectModel,
+    script_doc: ScriptDocument,
+    topic_config: TopicConfig,
+    footage_client: Any,
+) -> bool:
+    """Fire-and-forget verify prefetch; never lets a downstream failure block approval."""
+    try:
+        request = build_prefetch_request(project, script_doc, topic_config)
+        if not request.requests:
+            return True
+        await footage_client.search_batch_v2(request)
+        return True
+    except Exception as exc:  # noqa: BLE001 - prefetch is best-effort by design
+        logger.warning(
+            "Verify prefetch failed for project_id=%s: %s", project.id, exc
+        )
+        return False
+
+
 async def approve_script(
-    session: AsyncSession, project_id: str
+    session: AsyncSession,
+    project_id: str,
+    footage_client: Any = _FOOTAGE_CLIENT_UNSET,
 ) -> ProjectDetailDTO:
     project = await get_project_model(session, project_id)
     current_status = ProjectStatus(project.status)
@@ -280,6 +497,9 @@ async def approve_script(
     await session.commit()
     await session.refresh(project)
     await session.refresh(script_row)
+
+    if footage_client is not _FOOTAGE_CLIENT_UNSET:
+        await trigger_project_prefetch(project, script_doc, topic_dto.config, footage_client)
 
     return ProjectDetailDTO(
         project=to_project_dto(project),
@@ -399,6 +619,7 @@ async def upsert_scene(
 
     project = await get_project_model(session, project_id)
     _ensure_script_mutable(project)
+    _ensure_scene_query_valid(scene, path_prefix="footage_query")
     script_row = await get_current_script_model(session, project)
     current_doc = ScriptDocument.model_validate(script_row.data)
 

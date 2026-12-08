@@ -163,6 +163,12 @@ class SceneFootageModel(Base):
     edits: Mapped[list[dict[str, Any]]] = mapped_column(
         JsonVariant, nullable=False, default=list
     )
+    selected_rank: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
+    selection_via: Mapped[str | None] = mapped_column(String(32), nullable=True, default=None)
+    search_request_id: Mapped[str | None] = mapped_column(String(64), nullable=True, default=None)
+    search_snapshot: Mapped[dict[str, Any] | None] = mapped_column(
+        JsonVariant, nullable=True, default=None
+    )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
     )
