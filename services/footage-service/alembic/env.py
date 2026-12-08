@@ -8,7 +8,17 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 from alembic import context
 from footage_service.config import get_settings
 from footage_service.db import FOOTAGE_SCHEMA, Base
-from footage_service.models import FootageItem  # noqa: F401
+from footage_service.models import (  # noqa: F401
+    Calibration,
+    FootageItem,
+    FootageSetting,
+    IndexRow,
+    LlmCache,
+    PrefetchResult,
+    ReindexRun,
+    SearchEvent,
+    SearchFeedback,
+)
 
 config = context.config
 

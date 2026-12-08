@@ -34,6 +34,46 @@ class Settings(BaseSettings):
     presign_expiry_seconds: int = 3600
     default_footage_language: str = "vi"
 
+    # --- MVP 2 Inference & Embedding Gateway ---
+    inference_service_url: str = "http://inference-service:8003"
+    embedding_model: str = "gemini/gemini-embedding-001"
+    embedding_dim: int = 1024
+
+    # --- MVP 2 Footage Search Engine ---
+    engine_impl: str = "hybrid"  # hybrid | v0
+    template_variant: str = "natural"  # natural | labeled
+    rerank_model: str = ""
+
+    # --- MVP 2 LLM (Normalizer, canonicalize, Rerank B) ---
+    anthropic_base_url: str = ""
+    anthropic_api_key: str = ""
+    llm_fast_model: str = "high"
+    llm_strong_model: str = "high"
+
+    # --- MVP 2 feature flags ---
+    enable_multi_query: bool = False
+    enable_rerank_a: bool = False
+    enable_rerank_b: bool = False
+    enable_visual_verify: bool = False
+    enable_vlm_suggest: bool = False
+    enable_image_channel: bool = False
+
+    # --- MVP 2 fusion weights & ranking params ---
+    w_dense_main: float = 1.0
+    w_dense_alt: float = 0.6
+    w_sparse_en: float = 0.5
+    w_sparse_orig: float = 0.3
+    rrf_k: int = 60
+    rerank_a_alpha: float = 0.7
+
+    # --- MVP 2 timeouts & budget ---
+    normalize_timeout_ms: int = 1500
+    probe_timeout_ms: int = 1500
+    rerank_b_timeout_ms: int = 6000
+    visual_verify_timeout_ms: int = 10000
+    visual_verify_auto_limit: int = 10
+    llm_cost_cap_per_search_usd: float = 0.05
+
 
 @lru_cache
 def get_settings() -> Settings:
