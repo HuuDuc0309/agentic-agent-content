@@ -95,6 +95,11 @@ export function useAgentChat(projectId: string): UseAgentChatResult {
                 : t,
             );
           });
+          // `probe_footage` is the Agent-side coverage check; refresh the
+          // Script Editor's `['coverage', projectId]` badges on success.
+          if (evt.data.tool_name === "probe_footage" && evt.data.ok) {
+            await queryClient.invalidateQueries({ queryKey: ["coverage", projectId] });
+          }
           break;
 
         case "agent.script_updated":

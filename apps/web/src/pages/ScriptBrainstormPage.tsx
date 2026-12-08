@@ -19,7 +19,34 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { api } from "@/api/client";
-import type { Orientation, SceneItem, ScriptDocument } from "@/api/types";
+import type {
+  CoverageLevel,
+  MoodType,
+  Orientation,
+  SceneItem,
+  ScriptDocument,
+  SceneVisualQueryV2,
+  ShotType,
+} from "@/api/types";
+import {
+  COVERAGE_LABELS,
+  ProbeCoverageButton,
+  ScriptCoverageBadge,
+  coverageQueryKey,
+  coverageSnapshotFromStatus,
+  type CoverageSnapshot,
+} from "@/components/script/CoverageBadge";
+import {
+  isSceneVisualQueryV2,
+  maxKeywords,
+  QUERY_MOODS,
+  minVisualLength,
+  patchCoreQuery,
+  patchV2Query,
+  upgradeToV2Query,
+  QUERY_SHOT_TYPES,
+  type SceneQuery,
+} from "@/components/script/scriptFootageQuery";
 import { ScriptStatusBadge } from "@/components/StatusBadge";
 import { WorkflowStepper } from "@/components/WorkflowStepper";
 import { Alert } from "@/components/ui/Alert";
@@ -42,11 +69,21 @@ function cloneScript(doc: ScriptDocument): ScriptDocument {
     cta: doc.cta,
     scenes: doc.scenes.map((s) => ({
       ...s,
-      footage_query: {
-        ...s.footage_query,
-        keywords: [...s.footage_query.keywords],
-        ...("ext" in s.footage_query ? { ext: { ...s.footage_query.ext } } : {}),
-      },
+      footage_query: isSceneVisualQueryV2(s.footage_query)
+        ? {
+            ...s.footage_query,
+            keywords: [...s.footage_query.keywords],
+            alt_visuals: [...s.footage_query.alt_visuals],
+            subjects: [...s.footage_query.subjects],
+            actions: [...s.footage_query.actions],
+            must_have: [...s.footage_query.must_have],
+            avoid: [...s.footage_query.avoid],
+          }
+        : {
+            ...s.footage_query,
+            keywords: [...s.footage_query.keywords],
+            ext: { ...s.footage_query.ext },
+          },
     })),
   };
 }
@@ -56,6 +93,90 @@ function defaultOrientationFromAspect(aspect?: string): Orientation | null {
   if (aspect === "16:9") return "horizontal";
   if (aspect === "1:1") return "square";
   return null;
+}
+
+interface V2QueryFieldsProps {
+  query: SceneVisualQueryV2;
+  onChange: (patch: Partial<SceneVisualQueryV2>) => void;
+}
+
+/** v0.2-only editor fields; rendered only once a scene is on `SceneVisualQueryV2`. */
+function V2QueryFields({ query, onChange }: V2QueryFieldsProps) {
+  const listField = (
+    label: string,
+    key: "alt_visuals" | "must_have" | "avoid" | "subjects" | "actions",
+    placeholder: string,
+    max: number,
+  ) => (
+    <div>
+      <Label>
+        {label} (phân tách dấu phẩy, tối đa {max})
+      </Label>
+      <Input
+        value={query[key].join(", ")}
+        onChange={(e) =>
+          onChange({ [key]: parseTagsInput(e.target.value).slice(0, max) })
+        }
+        placeholder={placeholder}
+      />
+    </div>
+  );
+
+  return (
+    <div className="space-y-2.5 border-t border-slate-200/70 pt-2.5">
+      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+        <div>
+          <Label>Loại cảnh (shot_type)</Label>
+          <Select
+            value={query.shot_type ?? ""}
+            onChange={(e) =>
+              onChange({ shot_type: (e.target.value || null) as ShotType | null })
+            }
+          >
+            <option value="">Bất kỳ</option>
+            {QUERY_SHOT_TYPES.map((value) => (
+              <option key={value} value={value}>
+                {value}
+              </option>
+            ))}
+          </Select>
+        </div>
+        <div>
+          <Label>Cảm xúc (mood)</Label>
+          <Select
+            value={query.mood ?? ""}
+            onChange={(e) => onChange({ mood: (e.target.value || null) as MoodType | null })}
+          >
+            <option value="">Bất kỳ</option>
+            {QUERY_MOODS.map((value) => (
+              <option key={value} value={value}>
+                {value}
+              </option>
+            ))}
+          </Select>
+        </div>
+      </div>
+      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+        {listField("Alt visuals (phương án thay thế)", "alt_visuals", "wide shot, ...", 2)}
+        {listField("Must have (bắt buộc có)", "must_have", "charger, hand", 3)}
+      </div>
+      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+        <div>
+          <Label>Setting (bối cảnh)</Label>
+          <Input
+            value={query.setting}
+            onChange={(e) => onChange({ setting: e.target.value })}
+            placeholder="wooden desk"
+          />
+        </div>
+        {listField("Avoid (cần tránh)", "avoid", "logo, text overlay", 5)}
+      </div>
+      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+        {listField("Subjects (chủ thể)", "subjects", "hand, smartphone", 5)}
+        {listField("Actions (hành động)", "actions", "plugging in", 5)}
+      </div>
+    </div>
+  );
 }
 
 export function ScriptBrainstormPage() {
@@ -80,6 +201,19 @@ export function ScriptBrainstormPage() {
     queryKey: ["messages", projectId],
     queryFn: () => api.listMessages(projectId),
     enabled: Boolean(projectId),
+  });
+
+  // Coverage badges: merge prefetch results into the snapshot the probe seeds,
+  // so a candidates refetch never drops probe-only scenes.
+  const coverageQuery = useQuery<CoverageSnapshot>({
+    queryKey: coverageQueryKey(projectId),
+    queryFn: async () => {
+      const status = await api.getCandidates(projectId);
+      return coverageSnapshotFromStatus(status);
+    },
+    enabled: Boolean(projectId),
+    staleTime: 30_000,
+    retry: false,
   });
 
   const chat = useAgentChat(projectId);
@@ -154,13 +288,15 @@ export function ScriptBrainstormPage() {
       if (s.est_duration_s <= 0.5 || s.est_duration_s > 60) {
         throw new Error(`Scene #${i + 1}: Thời lượng phải > 0.5s và <= 60s.`);
       }
-      if (s.footage_query.visual.trim().length < 5) {
+      if (s.footage_query.visual.trim().length < minVisualLength(s.footage_query)) {
         throw new Error(
-          `Scene #${i + 1}: Mô tả hình ảnh (footage_query.visual) phải có ít nhất 5 ký tự.`,
+          `Scene #${i + 1}: Mô tả hình ảnh (footage_query.visual) phải có ít nhất ${minVisualLength(
+            s.footage_query,
+          )} ký tự.`,
         );
       }
-      if (s.footage_query.keywords.length > 10) {
-        throw new Error(`Scene #${i + 1}: Tối đa 10 keywords.`);
+      if (s.footage_query.keywords.length > maxKeywords(s.footage_query)) {
+        throw new Error(`Scene #${i + 1}: Tối đa ${maxKeywords(s.footage_query)} keywords.`);
       }
     }
   }
@@ -204,6 +340,25 @@ export function ScriptBrainstormPage() {
       scenes: prev.scenes.map((s, i) => (i === index ? { ...s, ...patch } : s)),
     }));
   };
+
+  const updateSceneQuery = (index: number, updater: (q: SceneQuery) => SceneQuery) => {
+    updateDraft((prev) => ({
+      ...prev,
+      scenes: prev.scenes.map((s, i) =>
+        i === index ? { ...s, footage_query: updater(s.footage_query) } : s,
+      ),
+    }));
+  };
+
+  const coverageResults = coverageQuery.data?.results ?? {};
+  const coverageCounts = useMemo(() => {
+    const counts: Record<CoverageLevel, number> = { good: 0, weak: 0, missing: 0 };
+    for (const s of draft?.scenes ?? []) {
+      const info = coverageResults[s.scene_id];
+      if (info) counts[info.coverage] += 1;
+    }
+    return counts;
+  }, [coverageResults, draft?.scenes]);
 
   const addScene = () => {
     if (!draft) return;
@@ -513,6 +668,10 @@ export function ScriptBrainstormPage() {
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
+                  <ProbeCoverageButton
+                    projectId={projectId}
+                    sceneIds={(scriptQuery.data?.data.scenes ?? []).map((s) => s.scene_id)}
+                  />
                   <Button
                     variant="outline"
                     size="sm"
@@ -580,6 +739,13 @@ export function ScriptBrainstormPage() {
                     </Link>
                   </>
                 ) : null}
+                <span>•</span>
+                <span className="inline-flex items-center gap-1.5" aria-live="polite">
+                  <span>Độ phủ kho:</span>
+                  <Badge tone="emerald">{COVERAGE_LABELS.good} {coverageCounts.good}</Badge>
+                  <Badge tone="amber">{COVERAGE_LABELS.weak} {coverageCounts.weak}</Badge>
+                  <Badge tone="rose">{COVERAGE_LABELS.missing} {coverageCounts.missing}</Badge>
+                </span>
               </div>
             </CardHeader>
 
@@ -690,6 +856,7 @@ export function ScriptBrainstormPage() {
                               <code className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-mono text-slate-700">
                                 {scene.scene_id}
                               </code>
+                              <ScriptCoverageBadge info={coverageResults[scene.scene_id]} />
                               <Input
                                 value={scene.role}
                                 onChange={(e) => updateScene(index, { role: e.target.value })}
@@ -767,35 +934,55 @@ export function ScriptBrainstormPage() {
 
                           {/* Footage Query V0 */}
                           <div className="rounded-lg bg-slate-50 p-3 space-y-2.5 border border-slate-200/70">
-                            <div className="text-[11px] font-semibold text-slate-700">
-                              Footage Query (C5)
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="text-[11px] font-semibold text-slate-700">
+                                Footage Query (C5 · {isSceneVisualQueryV2(scene.footage_query) ? "v0.2" : "v0.1"})
+                              </div>
+                              {isSceneVisualQueryV2(scene.footage_query) ? null : (
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  onClick={() =>
+                                    updateSceneQuery(index, (q) => upgradeToV2Query(q))
+                                  }
+                                  title="Nâng query lên SceneVisualQueryV2 (giữ nguyên visual/keywords hiện có)"
+                                >
+                                  <Wrench className="h-3 w-3" />
+                                  Nâng lên v0.2
+                                </Button>
+                              )}
                             </div>
                             <div>
-                              <Label required>Mô tả hình ảnh cần tìm (visual, tối thiểu 5 ký tự)</Label>
+                              <Label required>
+                                Mô tả hình ảnh cần tìm (visual, tối thiểu{" "}
+                                {minVisualLength(scene.footage_query)} ký tự)
+                              </Label>
                               <Input
                                 value={scene.footage_query.visual}
                                 onChange={(e) =>
-                                  updateScene(index, {
-                                    footage_query: {
-                                      ...scene.footage_query,
-                                      visual: e.target.value,
-                                    },
-                                  })
+                                  updateSceneQuery(index, (q) =>
+                                    patchCoreQuery(q, { visual: e.target.value }),
+                                  )
                                 }
                               />
                             </div>
                             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
                               <div className="sm:col-span-2">
-                                <Label>Keywords (phân tách dấu phẩy, tối đa 10)</Label>
+                                <Label>
+                                  Keywords (phân tách dấu phẩy, tối đa{" "}
+                                  {maxKeywords(scene.footage_query)})
+                                </Label>
                                 <Input
                                   value={scene.footage_query.keywords.join(", ")}
                                   onChange={(e) =>
-                                    updateScene(index, {
-                                      footage_query: {
-                                        ...scene.footage_query,
-                                        keywords: parseTagsInput(e.target.value).slice(0, 10),
-                                      },
-                                    })
+                                    updateSceneQuery(index, (q) =>
+                                      patchCoreQuery(q, {
+                                        keywords: parseTagsInput(e.target.value).slice(
+                                          0,
+                                          maxKeywords(q),
+                                        ),
+                                      }),
+                                    )
                                   }
                                   placeholder="coffee, desk, morning"
                                 />
@@ -805,12 +992,11 @@ export function ScriptBrainstormPage() {
                                 <Select
                                   value={scene.footage_query.orientation ?? ""}
                                   onChange={(e) =>
-                                    updateScene(index, {
-                                      footage_query: {
-                                        ...scene.footage_query,
+                                    updateSceneQuery(index, (q) =>
+                                      patchCoreQuery(q, {
                                         orientation: (e.target.value || null) as Orientation | null,
-                                      },
-                                    })
+                                      }),
+                                    )
                                   }
                                 >
                                   <option value="">Bất kỳ</option>
@@ -820,6 +1006,21 @@ export function ScriptBrainstormPage() {
                                 </Select>
                               </div>
                             </div>
+
+                            {isSceneVisualQueryV2(scene.footage_query) ? (
+                              <V2QueryFields
+                                query={scene.footage_query}
+                                onChange={(patch) =>
+                                  updateSceneQuery(index, (q) => patchV2Query(q, patch))
+                                }
+                              />
+                            ) : (
+                              <p className="text-[11px] text-slate-500">
+                                Script v0.1 chỉ có visual/keywords/hướng khung hình. Bấm{" "}
+                                <em>Nâng lên v0.2</em> để thêm shot_type, mood, alt_visuals,
+                                must_have và avoid.
+                              </p>
+                            )}
                           </div>
 
                           <div>
