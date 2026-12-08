@@ -2,29 +2,41 @@ import createClient from "openapi-fetch";
 import type { paths } from "./schema";
 import type {
   AiGenMockRequest,
+  CanonicalizeRequest,
+  CanonicalizeResponse,
   ErrorCode,
   ErrorDetail,
   ErrorResponse,
   FootageBatchSearchOptions,
   FootageBatchSearchResponse,
+  FootageDescriptorV2,
   FootageItemDTO,
   FootageListResponse,
   FootageMetadataPatchRequest,
   FootageMetadataV0,
   FootageStatus,
   HealthResponse,
+  IndexStatus,
   ManifestDTO,
   MessageDTO,
+  MoodType,
   Orientation,
   ProjectCreateRequest,
   ProjectDTO,
   ProjectDetailDTO,
+  ReindexRunDTO,
+  ReindexScope,
   SceneFootageDTO,
   SceneSearchResult,
   SceneSelectionRequest,
   SceneSingleSearchRequest,
   ScriptSaveRequest,
   ScriptVersionDTO,
+  SearchMode,
+  SearchProfileName,
+  SearchRequest,
+  SearchResult,
+  ShotType,
   TopicCreateRequest,
   TopicDTO,
   TopicUpdateRequest,
@@ -242,15 +254,23 @@ export const api = {
     requestJson<ManifestDTO>(`/api/projects/${encodeURIComponent(projectId)}/manifest`),
 
   // Footage Library
-  listFootage: (params?: {
-    status?: FootageStatus | "";
-    orientation?: Orientation | "";
-    limit?: number;
-    offset?: number;
-  }) => {
+  listFootage: (params?: FootageListParams) => {
     const qs = new URLSearchParams();
     if (params?.status) qs.set("status", params.status);
     if (params?.orientation) qs.set("orientation", params.orientation);
+    if (params?.index_status) qs.set("index_status", params.index_status);
+    if (params?.needs_review !== undefined) {
+      qs.set("needs_review", String(params.needs_review));
+    }
+    if (params?.metadata_suspect !== undefined) {
+      qs.set("metadata_suspect", String(params.metadata_suspect));
+    }
+    if (params?.completeness_lt !== undefined) {
+      qs.set("completeness_lt", String(params.completeness_lt));
+    }
+    if (params?.shot_type) qs.set("shot_type", params.shot_type);
+    if (params?.mood) qs.set("mood", params.mood);
+    if (params?.topic_tag) qs.set("topic_tag", params.topic_tag);
     if (params?.limit !== undefined) qs.set("limit", String(params.limit));
     if (params?.offset !== undefined) qs.set("offset", String(params.offset));
     const query = qs.toString();
@@ -277,4 +297,58 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+
+  // --- MVP 2: Footage Library v2 ---
+  getDescriptor: (footageId: string) =>
+    requestJson<FootageDescriptorV2>(
+      `/api/footage/${encodeURIComponent(footageId)}/descriptor`,
+    ),
+  putDescriptor: (footageId: string, body: FootageDescriptorV2 | FootageMetadataV0) =>
+    requestJson<FootageItemDTO>(
+      `/api/footage/${encodeURIComponent(footageId)}/descriptor`,
+      {
+        method: "PUT",
+        body: JSON.stringify(body),
+      },
+    ),
+  canonicalize: (footageId: string, body: CanonicalizeRequest) =>
+    requestJson<CanonicalizeResponse>(
+      `/api/footage/${encodeURIComponent(footageId)}/canonicalize`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      },
+    ),
+  triggerReindex: (body: ReindexScope) =>
+    requestJson<ReindexRunDTO>("/api/footage/reindex", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  getReindexRun: (runId: string) =>
+    requestJson<ReindexRunDTO>(`/api/footage/reindex/${encodeURIComponent(runId)}`),
+  searchFootageEngine: (
+    body: SearchRequest,
+    options?: { signal?: AbortSignal; fastRaw?: boolean },
+  ) =>
+    requestJson<SearchResult>("/api/footage/search", {
+      method: "POST",
+      body: JSON.stringify({ ...body, fast_raw: options?.fastRaw ?? body.fast_raw }),
+      signal: options?.signal,
+    }),
 };
+
+export interface FootageListParams {
+  status?: FootageStatus | "";
+  orientation?: Orientation | "";
+  index_status?: IndexStatus | "";
+  needs_review?: boolean;
+  metadata_suspect?: boolean;
+  completeness_lt?: number;
+  shot_type?: ShotType | "";
+  mood?: MoodType | "";
+  topic_tag?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export type { SearchMode, SearchProfileName };

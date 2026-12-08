@@ -45,7 +45,7 @@ function cloneScript(doc: ScriptDocument): ScriptDocument {
       footage_query: {
         ...s.footage_query,
         keywords: [...s.footage_query.keywords],
-        ext: { ...s.footage_query.ext },
+        ...("ext" in s.footage_query ? { ext: { ...s.footage_query.ext } } : {}),
       },
     })),
   };

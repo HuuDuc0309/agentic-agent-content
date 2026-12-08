@@ -1,9 +1,30 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Film, RefreshCw, Save, Search, Upload, Video } from "lucide-react";
-import { useEffect, useState } from "react";
-import { api } from "@/api/client";
-import type { FootageItemDTO, FootageStatus, Orientation, SceneSearchResult } from "@/api/types";
-import { CoverageBadge, FootageStatusBadge } from "@/components/StatusBadge";
+import {
+  AlertTriangle,
+  Camera,
+  CheckCircle2,
+  Film,
+  History,
+  RefreshCw,
+  Search,
+  Upload,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  ApiError,
+  api,
+  type FootageListParams,
+} from "@/api/client";
+import type {
+  FootageDescriptorV2,
+  FootageItemDTO,
+  FootageStatus,
+  IndexStatus,
+  Orientation,
+  ReindexRunDTO,
+  SearchRequest,
+  SearchResult,
+} from "@/api/types";
 import { Alert } from "@/components/ui/Alert";
 import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
@@ -13,184 +34,484 @@ import { Input } from "@/components/ui/Input";
 import { Label } from "@/components/ui/Label";
 import { Select } from "@/components/ui/Select";
 import { Spinner } from "@/components/ui/Spinner";
-import { Textarea } from "@/components/ui/Textarea";
-import { formatDateTime, formatDuration, parseTagsInput } from "@/lib/utils";
+import { ClipList, DescriptorEditorForm } from "@/components/footage/DescriptorEditorForm";
+import {
+  descriptorFromItem,
+  itemCompleteness,
+} from "@/components/footage/FootageClipCard";
+import { CompletenessBar, LintAndCompletenessPanel } from "@/components/footage/LintAndCompletenessPanel";
+import { TestQueryPanel } from "@/components/footage/TestQueryPanel";
+import { INDEX_STATUS_LABELS } from "@/lib/footageLint";
+import { cn, formatDateTime, formatDuration } from "@/lib/utils";
+
+const DRAFT_STORAGE_KEY = "footage-library-v2-draft";
+const PAGE_LIMIT = 100;
+const REINDEX_POLL_MS = 1500;
+const FORCED_POLL_MS = 2000;
+
+type ReviewTab = "" | "needs_review" | "metadata_suspect" | "low_completeness";
+
+interface DraftState {
+  itemId: string;
+  descriptor: FootageDescriptorV2;
+  savedAt: string;
+}
+
+function readDraft(): DraftState | null {
+  try {
+    const raw = window.localStorage.getItem(DRAFT_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return null;
+    const candidate = parsed as Partial<DraftState>;
+    if (typeof candidate.itemId !== "string" || !candidate.descriptor) return null;
+    return candidate as DraftState;
+  } catch {
+    return null;
+  }
+}
+
+function isPollable(item: FootageItemDTO): boolean {
+  return (
+    item.status === "processing" ||
+    item.index_status === "pending"
+  );
+}
 
 export function FootageLibraryPage() {
   const queryClient = useQueryClient();
 
-  // Filters
+  // Filters & tabs
   const [statusFilter, setStatusFilter] = useState<FootageStatus | "">("");
   const [orientationFilter, setOrientationFilter] = useState<Orientation | "">("");
+  const [indexFilter, setIndexFilter] = useState<IndexStatus | "">("");
+  const [reviewTab, setReviewTab] = useState<ReviewTab>("");
+  const [topicTagFilter, setTopicTagFilter] = useState("");
 
-  // Upload form state
-  const [file, setFile] = useState<File | null>(null);
-  const [upTitle, setUpTitle] = useState("");
-  const [upDesc, setUpDesc] = useState("");
-  const [upSummary, setUpSummary] = useState("");
-  const [upTags, setUpTags] = useState("");
-  const [uploadError, setUploadError] = useState<string | null>(null);
-  const [uploadSuccess, setUploadSuccess] = useState<string | null>(null);
+  // Selection
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  // Snapshot of the opened clip so the editor survives filter changes that drop
+  // the clip out of the current list (e.g. saving clears "Cần rà soát").
+  const [editorItem, setEditorItem] = useState<FootageItemDTO | null>(null);
+  const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set());
 
-  // Selected item for proxy player + metadata edit
-  const [selectedItem, setSelectedItem] = useState<FootageItemDTO | null>(null);
-  const [editTitle, setEditTitle] = useState("");
-  const [editDesc, setEditDesc] = useState("");
-  const [editSummary, setEditSummary] = useState("");
-  const [editTags, setEditTags] = useState("");
-  const [editActive, setEditActive] = useState(true);
-  const [editNotice, setEditNotice] = useState<string | null>(null);
+  // Editor state
+  const [descriptor, setDescriptor] = useState<FootageDescriptorV2 | null>(null);
+  const [showCanonical, setShowCanonical] = useState(true);
+  const [editorError, setEditorError] = useState<string | null>(null);
+  const [editorNotice, setEditorNotice] = useState<string | null>(null);
+  const [draftSavedAt, setDraftSavedAt] = useState<string | null>(null);
+  const [draftRestored, setDraftRestored] = useState(false);
+  const [canonicalizePending, setCanonicalizePending] = useState(false);
+  const [retryPendingId, setRetryPendingId] = useState<string | null>(null);
 
-  // Test Search v0 state
-  const [searchVisual, setSearchVisual] = useState("");
-  const [searchKeywords, setSearchKeywords] = useState("");
-  const [searchOrientation, setSearchOrientation] = useState<Orientation | "">("");
-  const [searchResult, setSearchResult] = useState<SceneSearchResult | null>(null);
-  const [searchValidationError, setSearchValidationError] = useState<string | null>(null);
+  // Upload queue
+  const [queue, setQueue] = useState<File[]>([]);
+  const [queueBusy, setQueueBusy] = useState(false);
+  const [queueNotice, setQueueNotice] = useState<string | null>(null);
+  const [queueError, setQueueError] = useState<string | null>(null);
+
+  // Bulk apply
+  const [bulkTopicTags, setBulkTopicTags] = useState("");
+  const [bulkSetting, setBulkSetting] = useState("");
+  const [bulkFacetKey, setBulkFacetKey] = useState("");
+  const [bulkFacetValues, setBulkFacetValues] = useState("");
+  const [bulkPending, setBulkPending] = useState(false);
+  const [bulkNotice, setBulkNotice] = useState<string | null>(null);
+
+  // Reindex
+  const [reindexRunId, setReindexRunId] = useState<string | null>(null);
+  const [reindexError, setReindexError] = useState<string | null>(null);
+
+  // Test query
+  const [showTestQuery, setShowTestQuery] = useState(false);
+
+  const listParams: FootageListParams = useMemo(() => {
+    const params: FootageListParams = {
+      status: statusFilter,
+      orientation: orientationFilter,
+      index_status: indexFilter,
+      limit: PAGE_LIMIT,
+      offset: 0,
+    };
+    if (reviewTab === "needs_review") params.needs_review = true;
+    if (reviewTab === "metadata_suspect") params.metadata_suspect = true;
+    if (reviewTab === "low_completeness") params.completeness_lt = 70;
+    if (topicTagFilter.trim()) params.topic_tag = topicTagFilter.trim();
+    return params;
+  }, [statusFilter, orientationFilter, indexFilter, reviewTab, topicTagFilter]);
 
   const footageQuery = useQuery({
-    queryKey: ["footage-library", statusFilter, orientationFilter],
-    queryFn: () =>
-      api.listFootage({
-        status: statusFilter,
-        orientation: orientationFilter,
-        limit: 50,
-        offset: 0,
-      }),
+    queryKey: ["footage", listParams],
+    queryFn: () => api.listFootage(listParams),
     refetchInterval: (query) => {
       const items = query.state.data?.items ?? [];
-      const hasProcessing = items.some((item) => item.status === "processing");
-      return hasProcessing ? 2500 : false;
+      return items.some(isPollable) ? FORCED_POLL_MS : false;
     },
   });
 
-  // Keep selectedItem synced with latest polled data
-  useEffect(() => {
-    if (!selectedItem || !footageQuery.data) return;
-    const fresh = footageQuery.data.items.find((i) => i.id === selectedItem.id);
-    if (fresh) {
-      setSelectedItem(fresh);
-    }
-  }, [footageQuery.data, selectedItem]);
+  const items = footageQuery.data?.items ?? [];
+  const total = footageQuery.data?.total ?? items.length;
+  const selectedItem =
+    items.find((item) => item.id === selectedId) ??
+    (editorItem?.id === selectedId ? editorItem : null);
 
-  const openInspector = (item: FootageItemDTO) => {
-    setSelectedItem(item);
-    setEditTitle(item.metadata.title);
-    setEditDesc(item.metadata.description);
-    setEditSummary(item.metadata.summary);
-    setEditTags(item.metadata.tags.join(", "));
-    setEditActive(item.is_active);
-    setEditNotice(null);
+  // Restore a local draft once on mount.
+  useEffect(() => {
+    const draft = readDraft();
+    if (draft) {
+      setDescriptor(draft.descriptor);
+      setDraftRestored(true);
+      setDraftSavedAt(draft.savedAt);
+    }
+  }, []);
+
+  // Fetch the authoritative descriptor when a clip is opened.
+  const descriptorQuery = useQuery({
+    queryKey: ["footage", selectedId, "descriptor"],
+    queryFn: () => api.getDescriptor(selectedId as string),
+    enabled: Boolean(selectedId),
+    staleTime: 0,
+  });
+
+  useEffect(() => {
+    if (!descriptorQuery.data || !selectedId) return;
+    setDescriptor(descriptorQuery.data);
+  }, [descriptorQuery.data, selectedId]);
+
+  // Vietnamese clips always surface the canonical panel; other clips can collapse it.
+  const effectiveShowCanonical = showCanonical || (descriptor?.original.lang ?? "vi") === "vi";
+
+  const openItem = useCallback((item: FootageItemDTO) => {
+    setSelectedId(item.id);
+    setEditorItem(item);
+    setEditorError(null);
+    setEditorNotice(null);
+    setDescriptor(item.descriptor ?? descriptorFromItem(item));
+  }, []);
+
+  // localStorage autosave every 5s (wrapped: storage may be blocked).
+  useEffect(() => {
+    if (!selectedId || !descriptor) return;
+    const timer = window.setInterval(() => {
+      try {
+        const draft: DraftState = {
+          itemId: selectedId,
+          descriptor,
+          savedAt: new Date().toISOString(),
+        };
+        window.localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(draft));
+        setDraftSavedAt(draft.savedAt);
+      } catch {
+        // Private mode / quota exceeded — drafting is best effort only.
+      }
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [selectedId, descriptor]);
+
+  const clearDraft = () => {
+    try {
+      window.localStorage.removeItem(DRAFT_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+    setDraftSavedAt(null);
+    setDraftRestored(false);
   };
 
-  const uploadMutation = useMutation({
-    mutationFn: async () => {
-      if (!file) throw new Error("Vui lòng chọn file video.");
+  const invalidateLibrary = () => {
+    queryClient.invalidateQueries({ queryKey: ["footage"] });
+  };
+
+  const saveMutation = useMutation({
+    mutationFn: (payload: { itemId: string; body: FootageDescriptorV2 }) =>
+      api.putDescriptor(payload.itemId, payload.body),
+    onSuccess: (updated, payload) => {
+      queryClient.setQueryData(["footage", payload.itemId, "descriptor"], updated.descriptor);
+      setEditorItem((prev) => (prev?.id === updated.id ? updated : prev));
+      if (updated.descriptor) setDescriptor(updated.descriptor);
+      invalidateLibrary();
+      setEditorError(null);
+      setEditorNotice(
+        `Đã lưu descriptor cho "${updated.metadata.title}" (index: ${updated.index_status}).`,
+      );
+      clearDraft();
+    },
+    onError: (error) => {
+      setEditorError(formatError(error));
+    },
+  });
+
+  const persist = async (): Promise<FootageItemDTO | null> => {
+    if (!selectedId || !descriptor) return null;
+    try {
+      return await saveMutation.mutateAsync({ itemId: selectedId, body: descriptor });
+    } catch {
+      return null;
+    }
+  };
+
+  const advanceToNext = (afterId: string | null) => {
+    if (items.length === 0) return;
+    const currentIndex = afterId ? items.findIndex((item) => item.id === afterId) : -1;
+    const next = items[(currentIndex + 1) % items.length];
+    if (next) openItem(next);
+  };
+
+  const handleSave = () => {
+    void persist();
+  };
+
+  const handleSaveAndNext = () => {
+    if (!selectedId) return;
+    const currentId = selectedId;
+    void (async () => {
+      const saved = await persist();
+      if (saved) advanceToNext(currentId);
+    })();
+  };
+
+  const handleCanonicalize = () => {
+    if (!selectedId || !descriptor) return;
+    setCanonicalizePending(true);
+    setEditorError(null);
+    void (async () => {
+      try {
+        const response = await api.canonicalize(selectedId, {
+          original: descriptor.original,
+          topic_tags: descriptor.topic_tags,
+        });
+        setDescriptor((prev) =>
+          prev
+            ? {
+                ...prev,
+                canonical: response.canonical,
+                canonical_source: response.canonical_source,
+                canonical_reviewed: false,
+              }
+            : prev,
+        );
+        setEditorNotice(
+          response.warnings.length > 0
+            ? `Đã tạo bản dịch nháp (${response.warnings.length} cảnh báo). Đọc và tick "Đã duyệt" nếu đúng ý.`
+            : 'Đã tạo bản dịch nháp. Đọc và tick "Đã duyệt" nếu đúng ý.',
+        );
+      } catch (error) {
+        setEditorError(formatError(error));
+      } finally {
+        setCanonicalizePending(false);
+      }
+    })();
+  };
+
+  const handleCopyPrevious = () => {
+    if (!selectedId || !descriptor) return;
+    const index = items.findIndex((item) => item.id === selectedId);
+    const previous = index > 0 ? items[index - 1] : null;
+    if (!previous) return;
+    const source = previous.descriptor ?? descriptorFromItem(previous);
+    setDescriptor({
+      ...descriptor,
+      canonical: {
+        ...descriptor.canonical,
+        setting: source.canonical.setting || descriptor.canonical.setting,
+      },
+      shot_type: source.shot_type !== "unknown" ? source.shot_type : descriptor.shot_type,
+      mood: source.mood !== "unknown" ? source.mood : descriptor.mood,
+      topic_tags: descriptor.topic_tags.length > 0 ? descriptor.topic_tags : source.topic_tags,
+      facets: { ...source.facets, ...descriptor.facets },
+    });
+    setEditorNotice(`Đã sao chép setting/facets/shot_type/mood/topic_tags từ "${previous.metadata.title}".`);
+  };
+
+  const handleRetry = (item: FootageItemDTO) => {
+    setRetryPendingId(item.id);
+    void (async () => {
+      try {
+        const run = await api.triggerReindex({ scope: "ids", footage_ids: [item.id] });
+        setReindexRunId(run.run_id);
+        setEditorNotice(`Đã xếp lại index cho "${item.metadata.title}" (run ${run.run_id}).`);
+        invalidateLibrary();
+      } catch (error) {
+        setEditorError(formatError(error));
+      } finally {
+        setRetryPendingId(null);
+      }
+    })();
+  };
+
+  // --- Reindex run polling ---
+  const reindexQuery = useQuery({
+    queryKey: ["reindex", reindexRunId],
+    queryFn: () => api.getReindexRun(reindexRunId as string),
+    enabled: Boolean(reindexRunId),
+    refetchInterval: (query) => {
+      const run = query.state.data as ReindexRunDTO | undefined;
+      if (!run) return REINDEX_POLL_MS;
+      return run.finished_at ? false : REINDEX_POLL_MS;
+    },
+  });
+
+  useEffect(() => {
+    if (reindexQuery.data?.finished_at) {
+      invalidateLibrary();
+    }
+  }, [reindexQuery.data?.finished_at]);
+
+  const triggerReindex = () => {
+    setReindexError(null);
+    void (async () => {
+      try {
+        const run = await api.triggerReindex({ scope: "stale", footage_ids: [] });
+        setReindexRunId(run.run_id);
+      } catch (error) {
+        setReindexError(formatError(error));
+      }
+    })();
+  };
+
+  // --- Upload queue ---
+  const uploadNextQueued = useCallback(
+    async (file: File) => {
+      const title = file.name.replace(/\.[^.]+$/, "");
       return api.uploadFootage(file, {
         schema_version: "0.1",
-        title: upTitle.trim(),
-        description: upDesc.trim(),
-        summary: upSummary.trim(),
-        tags: parseTagsInput(upTags).slice(0, 30),
+        title: title.length >= 2 ? title.slice(0, 200) : "Clip chưa đặt tên",
+        description: `Clip ${file.name}`,
+        summary: "",
+        tags: [],
         ext: {},
       });
     },
-    onSuccess: (created) => {
-      queryClient.invalidateQueries({ queryKey: ["footage-library"] });
-      setFile(null);
-      setUpTitle("");
-      setUpDesc("");
-      setUpSummary("");
-      setUpTags("");
-      setUploadError(null);
-      setUploadSuccess(
-        `Đã nhận clip "${created.metadata.title}" (status: ${created.status}). Hệ thống đang auto-poll tiến trình FFmpeg...`,
+    [],
+  );
+
+  const startQueue = () => {
+    if (queue.length === 0 || queueBusy) return;
+    setQueueBusy(true);
+    setQueueError(null);
+    setQueueNotice(null);
+    void (async () => {
+      let done = 0;
+      let failed = 0;
+      let lastCreated: FootageItemDTO | null = null;
+      for (const file of queue) {
+        try {
+          const created = await uploadNextQueued(file);
+          lastCreated = created;
+          done += 1;
+          setQueue((prev) => prev.filter((candidate) => candidate !== file));
+        } catch (error) {
+          failed += 1;
+          setQueueError(`${file.name}: ${formatError(error)}`);
+        }
+      }
+      invalidateLibrary();
+      setQueueNotice(
+        `Đã tải ${done} clip${failed > 0 ? `, ${failed} lỗi` : ""}. Sang clip đầu tiên để nhập mô tả.`,
       );
-      openInspector(created);
-    },
-  });
-
-  const patchMutation = useMutation({
-    mutationFn: () => {
-      if (!selectedItem) throw new Error("Chưa chọn footage");
-      return api.patchFootageMetadata(selectedItem.id, {
-        title: editTitle.trim(),
-        description: editDesc.trim(),
-        summary: editSummary.trim(),
-        tags: parseTagsInput(editTags).slice(0, 30),
-        is_active: editActive,
-      });
-    },
-    onSuccess: (updated) => {
-      queryClient.invalidateQueries({ queryKey: ["footage-library"] });
-      setSelectedItem(updated);
-      setEditNotice("Đã cập nhật metadata & đánh lại search index.");
-    },
-  });
-
-  const testSearchMutation = useMutation({
-    mutationFn: () =>
-      api.searchLibraryFootage({
-        query: {
-          schema_version: "0.1",
-          visual: searchVisual.trim(),
-          keywords: parseTagsInput(searchKeywords).slice(0, 10),
-          min_duration_s: null,
-          orientation: searchOrientation || null,
-          ext: {},
-        },
-        top_k: 6,
-      }),
-    onSuccess: (res) => {
-      setSearchResult(res);
-      setSearchValidationError(null);
-    },
-  });
-
-  const handleUpload = (e: React.FormEvent) => {
-    e.preventDefault();
-    setUploadSuccess(null);
-    if (!file) {
-      setUploadError("Vui lòng chọn file video (.mp4, .mov...).");
-      return;
-    }
-    if (upTitle.trim().length < 2) {
-      setUploadError("Tiêu đề (title) phải có ít nhất 2 ký tự.");
-      return;
-    }
-    if (upDesc.trim().length < 5) {
-      setUploadError("Mô tả (description) phải có ít nhất 5 ký tự.");
-      return;
-    }
-    setUploadError(null);
-    uploadMutation.mutate();
+      setQueueBusy(false);
+      if (lastCreated) openItem(lastCreated);
+    })();
   };
 
-  const handleTestSearch = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (searchVisual.trim().length < 5) {
-      setSearchValidationError("Mô tả visual phải có ít nhất 5 ký tự.");
+  // --- Bulk apply ---
+  const applyBulk = () => {
+    if (checkedIds.size === 0) return;
+    const topicTags = bulkTopicTags
+      .split(",")
+      .map((token) => token.trim())
+      .filter(Boolean);
+    const facetValues = bulkFacetValues
+      .split(",")
+      .map((token) => token.trim())
+      .filter(Boolean);
+    const facetKey = bulkFacetKey.trim().toLowerCase().replace(/\s+/g, "_");
+    if (topicTags.length === 0 && !bulkSetting.trim() && (!facetKey || facetValues.length === 0)) {
+      setBulkNotice("Nhập ít nhất một giá trị để áp dụng.");
       return;
     }
-    setSearchValidationError(null);
-    testSearchMutation.mutate();
+    setBulkPending(true);
+    setBulkNotice(null);
+    void (async () => {
+      let updatedCount = 0;
+      const failures: string[] = [];
+      for (const id of checkedIds) {
+        const item = items.find((candidate) => candidate.id === id);
+        if (!item) continue;
+        const base = item.descriptor ?? descriptorFromItem(item);
+        const next: FootageDescriptorV2 = {
+          ...base,
+          topic_tags:
+            topicTags.length > 0
+              ? Array.from(new Set([...base.topic_tags, ...topicTags])).slice(0, 10)
+              : base.topic_tags,
+          canonical: {
+            ...base.canonical,
+            setting: bulkSetting.trim() || base.canonical.setting,
+          },
+          facets:
+            facetKey && facetValues.length > 0
+              ? {
+                  ...base.facets,
+                  [facetKey]: Array.from(
+                    new Set([...(base.facets[facetKey] ?? []), ...facetValues]),
+                  ),
+                }
+              : base.facets,
+        };
+        try {
+          await api.putDescriptor(id, next);
+          updatedCount += 1;
+        } catch (error) {
+          failures.push(`${item.metadata.title}: ${formatError(error)}`);
+        }
+      }
+      invalidateLibrary();
+      setBulkPending(false);
+      setBulkNotice(
+        `Đã áp dụng cho ${updatedCount}/${checkedIds.size} clip${
+          failures.length > 0 ? ` — ${failures.length} lỗi` : ""
+        }.`,
+      );
+    })();
   };
 
-  const items = footageQuery.data?.items ?? [];
-  const hasProcessing = items.some((i) => i.status === "processing");
+  const toggleChecked = (id: string, next: boolean) => {
+    setCheckedIds((prev) => {
+      const clone = new Set(prev);
+      if (next) clone.add(id);
+      else clone.delete(id);
+      return clone;
+    });
+  };
+
+  const runTestQuery = (request: SearchRequest): Promise<SearchResult> =>
+    api.searchFootageEngine(request);
+
+  const reindexRun = reindexQuery.data;
+  const reindexProgress =
+    reindexRun && reindexRun.total > 0
+      ? Math.round(((reindexRun.done + reindexRun.failed) / reindexRun.total) * 100)
+      : 0;
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-bold text-slate-900">Footage Library (C4 &amp; Search v0)</h1>
+          <h1 className="text-xl font-bold text-slate-900">Footage Library v2</h1>
           <p className="text-xs text-slate-500">
-            Upload video gốc (RabbitMQ → FFmpeg worker tạo proxy &amp; thumbnail), quản lý metadata và test Search v0.
+            Nhập metadata nhanh (mục tiêu &lt; 60s/clip), duyệt bản canonical tiếng Anh và test query engine.
           </p>
         </div>
-        <div className="flex items-center gap-2">
-          {hasProcessing ? (
-            <Badge tone="amber">Đang auto-poll clip processing...</Badge>
+        <div className="flex flex-wrap items-center gap-2">
+          {draftSavedAt ? (
+            <Badge tone="sky">
+              Nháp lưu {formatDateTime(draftSavedAt)}
+            </Badge>
+          ) : null}
+          {items.some(isPollable) ? (
+            <Badge tone="amber">Đang poll clip processing/pending (2s)</Badge>
           ) : null}
           <Button
             variant="outline"
@@ -198,412 +519,431 @@ export function FootageLibraryPage() {
             onClick={() => footageQuery.refetch()}
             disabled={footageQuery.isFetching}
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${footageQuery.isFetching ? "animate-spin" : ""}`} />
+            <RefreshCw className={cn("h-3.5 w-3.5", footageQuery.isFetching && "animate-spin")} />
             Làm mới
           </Button>
         </div>
       </div>
 
-      {/* Top row: Upload + Test Search */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-        {/* Upload Card */}
-        <Card className="lg:col-span-6">
-          <CardHeader className="py-3">
-            <CardTitle className="text-sm flex items-center gap-2">
-              <Upload className="h-4 w-4 text-indigo-600" />
-              <span>Upload Footage Clip (POST /api/footage)</span>
-            </CardTitle>
-            <CardDescription>
-              Gửi multipart file + JSON FootageMetadataV0; worker xử lý bất đồng bộ.
-            </CardDescription>
-          </CardHeader>
-          <CardContent>
-            <form onSubmit={handleUpload} className="space-y-3">
-              {uploadError ? (
-                <Alert
-                  variant="error"
-                  message={uploadError}
-                  onDismiss={() => setUploadError(null)}
-                />
-              ) : null}
-              {uploadMutation.error ? <Alert error={uploadMutation.error} /> : null}
-              {uploadSuccess ? (
-                <Alert
-                  variant="success"
-                  message={uploadSuccess}
-                  onDismiss={() => setUploadSuccess(null)}
-                />
-              ) : null}
+      {draftRestored ? (
+        <Alert
+          variant="info"
+          title="Đã khôi phục bản nháp"
+          message="Form đang hiển thị bản nháp cục bộ chưa lưu. Mở lại clip để tải bản từ server nếu muốn bỏ nháp."
+          onDismiss={() => setDraftRestored(false)}
+        />
+      ) : null}
 
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div>
-                  <Label htmlFor="up-file" required>
-                    Video file
-                  </Label>
-                  <Input
-                    id="up-file"
-                    type="file"
-                    accept="video/*"
-                    onChange={(e) => {
-                      const picked = e.target.files?.[0] ?? null;
-                      setFile(picked);
-                      if (picked && !upTitle) {
-                        setUpTitle(picked.name.replace(/\.[^.]+$/, ""));
-                      }
-                    }}
-                  />
-                </div>
-                <div>
-                  <Label htmlFor="up-title" required>
-                    Tiêu đề (Title)
-                  </Label>
-                  <Input
-                    id="up-title"
-                    value={upTitle}
-                    onChange={(e) => setUpTitle(e.target.value)}
-                    placeholder="VD: Người dùng mở hộp tai nghe trên bàn làm việc"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <Label htmlFor="up-desc" required>
-                  Mô tả chi tiết (Description, &ge; 5 ký tự)
-                </Label>
-                <Textarea
-                  id="up-desc"
-                  rows={2}
-                  value={upDesc}
-                  onChange={(e) => setUpDesc(e.target.value)}
-                  placeholder="Mô tả bối cảnh, hành động, ánh sáng để phục vụ full-text search..."
-                />
-              </div>
-
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div>
-                  <Label htmlFor="up-summary">Tóm tắt ngắn (Summary)</Label>
-                  <Input
-                    id="up-summary"
-                    value={upSummary}
-                    onChange={(e) => setUpSummary(e.target.value)}
-                    placeholder="Cảnh cận bàn làm việc sáng"
-                  />
-                </div>
-                <div>
-                  <Label htmlFor="up-tags">Tags (phân tách dấu phẩy)</Label>
-                  <Input
-                    id="up-tags"
-                    value={upTags}
-                    onChange={(e) => setUpTags(e.target.value)}
-                    placeholder="unboxing, tech, desk, vietnam"
-                  />
-                </div>
-              </div>
-
-              <div className="flex justify-end">
-                <Button type="submit" disabled={uploadMutation.isPending}>
-                  <Upload className="h-3.5 w-3.5" />
-                  {uploadMutation.isPending ? "Đang tải lên..." : "Upload Clip"}
-                </Button>
-              </div>
-            </form>
-          </CardContent>
-        </Card>
-
-        {/* Test Search v0 Card */}
-        <Card className="lg:col-span-6">
-          <CardHeader className="py-3">
-            <CardTitle className="text-sm flex items-center gap-2">
-              <Search className="h-4 w-4 text-indigo-600" />
-              <span>Test Search v0 (POST /api/footage/search)</span>
-            </CardTitle>
-            <CardDescription>
-              Kiểm tra độ khớp giữa FootageQueryV0 và tsvector/metadata trong thư viện.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-3">
-            <form onSubmit={handleTestSearch} className="space-y-3">
-              {searchValidationError ? (
-                <Alert
-                  variant="error"
-                  message={searchValidationError}
-                  onDismiss={() => setSearchValidationError(null)}
-                />
-              ) : null}
-              {testSearchMutation.error ? <Alert error={testSearchMutation.error} /> : null}
-
-              <div>
-                <Label htmlFor="s-visual" required>
-                  Mô tả hình ảnh (visual)
-                </Label>
-                <Input
-                  id="s-visual"
-                  value={searchVisual}
-                  onChange={(e) => setSearchVisual(e.target.value)}
-                  placeholder="VD: Cận cảnh bàn làm việc hiện đại với laptop"
-                />
-              </div>
-
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                <div className="sm:col-span-2">
-                  <Label htmlFor="s-keywords">Keywords</Label>
-                  <Input
-                    id="s-keywords"
-                    value={searchKeywords}
-                    onChange={(e) => setSearchKeywords(e.target.value)}
-                    placeholder="desk, laptop, tech"
-                  />
-                </div>
-                <div>
-                  <Label htmlFor="s-orient">Orientation</Label>
-                  <Select
-                    id="s-orient"
-                    value={searchOrientation}
-                    onChange={(e) => setSearchOrientation(e.target.value as Orientation | "")}
-                  >
-                    <option value="">Bất kỳ</option>
-                    <option value="vertical">vertical</option>
-                    <option value="horizontal">horizontal</option>
-                    <option value="square">square</option>
-                  </Select>
-                </div>
-              </div>
-
-              <div className="flex justify-end">
-                <Button type="submit" variant="outline" disabled={testSearchMutation.isPending}>
-                  <Search className="h-3.5 w-3.5" />
-                  {testSearchMutation.isPending ? "Đang tìm..." : "Chạy Test Search"}
-                </Button>
-              </div>
-            </form>
-
-            {searchResult ? (
-              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2 max-h-48 overflow-y-auto">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="font-semibold text-slate-700">
-                    Tìm thấy {searchResult.candidates.length} kết quả
-                  </span>
-                  <CoverageBadge coverage={searchResult.coverage} />
-                </div>
-                {searchResult.candidates.map((c) => (
-                  <button
-                    key={c.footage.id}
-                    type="button"
-                    onClick={() => openInspector(c.footage)}
-                    className="w-full rounded-md border border-slate-200 bg-white px-2.5 py-2 text-left text-xs hover:border-indigo-300 cursor-pointer flex items-center justify-between gap-2"
-                  >
-                    <div className="min-w-0">
-                      <div className="font-medium text-slate-900 truncate">
-                        {c.footage.metadata.title}
-                      </div>
-                      <div className="text-[10px] text-slate-500 truncate">
-                        {c.match_reasons.join(" • ") || c.footage.metadata.description}
-                      </div>
-                    </div>
-                    <Badge tone="indigo">Score {c.score.toFixed(2)}</Badge>
-                  </button>
-                ))}
-              </div>
-            ) : null}
-          </CardContent>
-        </Card>
-      </div>
-
-      {/* Bottom row: Library Grid + Inspector */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12 items-start">
-        {/* Library Grid */}
-        <div className="lg:col-span-7 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-sm font-semibold text-slate-800">
-              Danh sách Clips ({footageQuery.data?.total ?? items.length})
-            </h2>
-            <div className="flex items-center gap-2">
-              <Select
-                value={statusFilter}
-                onChange={(e) => setStatusFilter(e.target.value as FootageStatus | "")}
-                className="h-8 w-36 text-xs"
-              >
-                <option value="">Tất cả status</option>
-                <option value="processing">processing</option>
-                <option value="ready">ready</option>
-                <option value="failed">failed</option>
-              </Select>
-              <Select
-                value={orientationFilter}
-                onChange={(e) => setOrientationFilter(e.target.value as Orientation | "")}
-                className="h-8 w-36 text-xs"
-              >
-                <option value="">Tất cả hướng</option>
-                <option value="vertical">vertical</option>
-                <option value="horizontal">horizontal</option>
-                <option value="square">square</option>
-              </Select>
-            </div>
-          </div>
-
-          {footageQuery.isLoading ? (
-            <div className="py-12 flex justify-center">
-              <Spinner label="Đang tải thư viện footage..." />
-            </div>
-          ) : footageQuery.error ? (
-            <Alert error={footageQuery.error} />
-          ) : items.length === 0 ? (
-            <EmptyState
-              icon={<Film className="h-10 w-10" />}
-              title="Thư viện chưa có clip nào"
-              description="Upload một vài video MP4 ở khung phía trên để Media Worker xử lý proxy và sẵn sàng ghép kịch bản."
-            />
-          ) : (
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              {items.map((item) => {
-                const isSelected = selectedItem?.id === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => openInspector(item)}
-                    className={`rounded-xl border bg-white text-left overflow-hidden transition-colors cursor-pointer ${
-                      isSelected
-                        ? "border-indigo-500 ring-2 ring-indigo-500/20"
-                        : "border-slate-200 hover:border-indigo-300"
-                    }`}
-                  >
-                    <div className="relative aspect-video bg-slate-900 flex items-center justify-center overflow-hidden">
-                      {item.thumbnail_url ? (
-                        <img
-                          src={item.thumbnail_url}
-                          alt={item.metadata.title}
-                          className="h-full w-full object-cover"
-                        />
-                      ) : (
-                        <Video className="h-8 w-8 text-slate-600" />
-                      )}
-                      <div className="absolute top-2 right-2">
-                        <FootageStatusBadge status={item.status} />
-                      </div>
-                      {item.duration_s ? (
-                        <span className="absolute bottom-2 right-2 rounded bg-black/75 px-1.5 py-0.5 text-[10px] font-medium text-white">
-                          {formatDuration(item.duration_s)}
-                        </span>
-                      ) : null}
-                    </div>
-
-                    <div className="p-3 space-y-1.5">
-                      <div className="flex items-start justify-between gap-2">
-                        <h3 className="text-xs font-semibold text-slate-900 line-clamp-1">
-                          {item.metadata.title}
-                        </h3>
-                        {!item.is_active ? <Badge tone="neutral">Ẩn</Badge> : null}
-                      </div>
-                      <p className="text-[11px] text-slate-500 line-clamp-2">
-                        {item.metadata.description}
-                      </p>
-                      <div className="flex flex-wrap items-center gap-1 pt-0.5 text-[10px] text-slate-400">
-                        {item.orientation ? <span>{item.orientation}</span> : null}
-                        {item.width && item.height ? (
-                          <span>
-                            • {item.width}x{item.height}
-                          </span>
-                        ) : null}
-                        <span>• {formatDateTime(item.created_at)}</span>
-                      </div>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          )}
+      {/* Review tabs + filters */}
+      <div className="flex flex-wrap items-end gap-2">
+        <div
+          role="tablist"
+          aria-label="Lọc nhanh Cần rà soát"
+          className="flex flex-wrap gap-1 rounded-lg border border-slate-200 bg-white p-1"
+        >
+          {[
+            { key: "" as ReviewTab, label: "Tất cả" },
+            { key: "needs_review" as ReviewTab, label: "Cần rà soát" },
+            { key: "metadata_suspect" as ReviewTab, label: "Metadata nghi vấn" },
+            { key: "low_completeness" as ReviewTab, label: "Completeness < 70" },
+          ].map((tab) => (
+            <button
+              key={tab.key || "all"}
+              type="button"
+              role="tab"
+              aria-selected={reviewTab === tab.key}
+              onClick={() => setReviewTab(tab.key)}
+              className={cn(
+                "cursor-pointer rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors",
+                reviewTab === tab.key
+                  ? "bg-indigo-600 text-white"
+                  : "text-slate-600 hover:bg-slate-100",
+              )}
+            >
+              {tab.label}
+            </button>
+          ))}
         </div>
 
-        {/* Inspector: Proxy Player + Patch Metadata */}
-        <Card className="lg:col-span-5 sticky top-20">
-          <CardHeader className="py-3">
-            <CardTitle className="text-sm">Chi tiết Clip &amp; Sửa Metadata</CardTitle>
-            <CardDescription>
-              {selectedItem ? `ID: ${selectedItem.id}` : "Chọn một clip bên trái để xem proxy và chỉnh sửa"}
-            </CardDescription>
-          </CardHeader>
+        <Select
+          aria-label="Lọc status"
+          value={statusFilter}
+          onChange={(event) => setStatusFilter(event.target.value as FootageStatus | "")}
+          className="h-8 w-32 text-xs"
+        >
+          <option value="">Mọi status</option>
+          <option value="processing">processing</option>
+          <option value="ready">ready</option>
+          <option value="failed">failed</option>
+        </Select>
+        <Select
+          aria-label="Lọc hướng"
+          value={orientationFilter}
+          onChange={(event) => setOrientationFilter(event.target.value as Orientation | "")}
+          className="h-8 w-32 text-xs"
+        >
+          <option value="">Mọi hướng</option>
+          <option value="vertical">vertical</option>
+          <option value="horizontal">horizontal</option>
+          <option value="square">square</option>
+        </Select>
+        <Select
+          aria-label="Lọc index status"
+          value={indexFilter}
+          onChange={(event) => setIndexFilter(event.target.value as IndexStatus | "")}
+          className="h-8 w-36 text-xs"
+        >
+          <option value="">Mọi index</option>
+          {(Object.keys(INDEX_STATUS_LABELS) as IndexStatus[]).map((value) => (
+            <option key={value} value={value}>
+              {INDEX_STATUS_LABELS[value]}
+            </option>
+          ))}
+        </Select>
+        <Input
+          aria-label="Lọc topic tag"
+          value={topicTagFilter}
+          onChange={(event) => setTopicTagFilter(event.target.value)}
+          placeholder="topic tag"
+          className="h-8 w-32 text-xs"
+        />
+        <Button variant="outline" size="sm" onClick={triggerReindex}>
+          <History className="h-3.5 w-3.5" />
+          Reindex clip cũ
+        </Button>
+      </div>
 
-          <CardContent className="space-y-4">
-            {!selectedItem ? (
-              <p className="py-8 text-center text-xs text-slate-400">
-                Chưa chọn clip nào.
-              </p>
-            ) : (
-              <>
-                <div className="overflow-hidden rounded-lg bg-slate-950 aspect-video flex items-center justify-center">
-                  {selectedItem.proxy_url ? (
-                    <video
-                      key={selectedItem.proxy_url}
-                      controls
-                      preload="metadata"
-                      poster={selectedItem.thumbnail_url ?? undefined}
-                      src={selectedItem.proxy_url}
-                      className="h-full w-full object-contain"
-                    />
-                  ) : (
-                    <div className="text-center px-4 text-xs text-slate-400">
-                      {selectedItem.status === "processing"
-                        ? "Clip đang được Media Worker xử lý proxy..."
-                        : "Không có proxy video."}
-                    </div>
-                  )}
-                </div>
-
-                {patchMutation.error ? <Alert error={patchMutation.error} /> : null}
-                {editNotice ? (
-                  <Alert
-                    variant="success"
-                    message={editNotice}
-                    onDismiss={() => setEditNotice(null)}
-                  />
-                ) : null}
-
-                <div className="space-y-3">
-                  <div>
-                    <Label>Title</Label>
-                    <Input value={editTitle} onChange={(e) => setEditTitle(e.target.value)} />
-                  </div>
-                  <div>
-                    <Label>Description</Label>
-                    <Textarea
-                      rows={3}
-                      value={editDesc}
-                      onChange={(e) => setEditDesc(e.target.value)}
-                    />
-                  </div>
-                  <div>
-                    <Label>Summary</Label>
-                    <Input value={editSummary} onChange={(e) => setEditSummary(e.target.value)} />
-                  </div>
-                  <div>
-                    <Label>Tags (dấu phẩy)</Label>
-                    <Input value={editTags} onChange={(e) => setEditTags(e.target.value)} />
-                  </div>
-                  <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={editActive}
-                      onChange={(e) => setEditActive(e.target.checked)}
-                      className="h-4 w-4 rounded border-slate-300 text-indigo-600"
-                    />
-                    <span>Hiển thị trong tìm kiếm (is_active)</span>
-                  </label>
-                </div>
-
-                <Button
-                  className="w-full"
-                  disabled={patchMutation.isPending}
-                  onClick={() => patchMutation.mutate()}
-                >
-                  <Save className="h-3.5 w-3.5" />
-                  {patchMutation.isPending ? "Đang lưu..." : "Lưu Metadata (PATCH)"}
-                </Button>
-              </>
-            )}
+      {reindexError ? <Alert variant="error" message={reindexError} /> : null}
+      {reindexRun ? (
+        <Card>
+          <CardContent className="space-y-1.5 py-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <span className="font-semibold text-slate-700">
+                Tiến trình reindex (run {reindexRun.run_id})
+              </span>
+              <span className="text-slate-500">
+                {reindexRun.done + reindexRun.failed}/{reindexRun.total} • lỗi {reindexRun.failed}
+              </span>
+            </div>
+            <div
+              role="progressbar"
+              aria-label="Tiến trình reindex"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={reindexProgress}
+              className="h-2 w-full overflow-hidden rounded-full bg-slate-200"
+            >
+              <div
+                className={cn(
+                  "h-full rounded-full transition-all",
+                  reindexRun.finished_at ? "bg-emerald-500" : "bg-indigo-500",
+                )}
+                style={{ width: `${reindexProgress}%` }}
+              />
+            </div>
+            <p className="text-[10px] text-slate-500">
+              {reindexRun.finished_at ? "Hoàn tất." : "Đang chạy — tự làm mới mỗi 1.5s."}
+            </p>
           </CardContent>
         </Card>
+      ) : null}
+
+      <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-12">
+        {/* Clip list column */}
+        <div className="space-y-3 xl:col-span-4">
+          <Card>
+            <CardHeader className="py-3">
+              <div className="flex items-center justify-between gap-2">
+                <CardTitle className="text-sm">Kho clips ({total})</CardTitle>
+                {checkedIds.size > 0 ? (
+                  <Badge tone="indigo">Đã chọn {checkedIds.size}</Badge>
+                ) : null}
+              </div>
+              <CardDescription>
+                Chọn nhiều clip để áp dụng hàng loạt bên dưới.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              <div className="flex flex-wrap gap-1.5">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setCheckedIds(new Set(items.map((item) => item.id)))}
+                  disabled={items.length === 0}
+                >
+                  Chọn tất cả
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setCheckedIds(new Set())}
+                  disabled={checkedIds.size === 0}
+                >
+                  Bỏ chọn
+                </Button>
+              </div>
+
+              {footageQuery.isLoading ? (
+                <div className="flex justify-center py-8">
+                  <Spinner label="Đang tải thư viện..." />
+                </div>
+              ) : footageQuery.error ? (
+                <Alert error={footageQuery.error} />
+              ) : items.length === 0 ? (
+                <EmptyState
+                  icon={<Film className="h-9 w-9" />}
+                  title="Không có clip nào khớp bộ lọc"
+                  description="Xóa bộ lọc hoặc tải clip mới bằng hàng đợi upload bên dưới."
+                />
+              ) : (
+                <ClipList
+                  items={items}
+                  selectedId={selectedId}
+                  checkedIds={checkedIds}
+                  retryPendingId={retryPendingId}
+                  onSelect={openItem}
+                  onToggleCheck={toggleChecked}
+                  onRetry={handleRetry}
+                />
+              )}
+            </CardContent>
+          </Card>
+
+          {/* Bulk apply */}
+          <Card>
+            <CardHeader className="py-3">
+              <CardTitle className="text-sm">Áp dụng hàng loạt</CardTitle>
+              <CardDescription>
+                Áp cho {checkedIds.size} clip đã chọn: topic_tags, setting, facets.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-2">
+              <div>
+                <Label htmlFor="bulk-topic">Topic tags (dấu phẩy)</Label>
+                <Input
+                  id="bulk-topic"
+                  value={bulkTopicTags}
+                  onChange={(event) => setBulkTopicTags(event.target.value)}
+                  placeholder="tech, review"
+                />
+              </div>
+              <div>
+                <Label htmlFor="bulk-setting">Setting (canonical EN)</Label>
+                <Input
+                  id="bulk-setting"
+                  lang="en"
+                  value={bulkSetting}
+                  onChange={(event) => setBulkSetting(event.target.value)}
+                  placeholder="modern desk"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <Label htmlFor="bulk-facet-key">Facet key</Label>
+                  <Input
+                    id="bulk-facet-key"
+                    value={bulkFacetKey}
+                    onChange={(event) => setBulkFacetKey(event.target.value)}
+                    placeholder="product"
+                  />
+                </div>
+                <div>
+                  <Label htmlFor="bulk-facet-values">Facet values</Label>
+                  <Input
+                    id="bulk-facet-values"
+                    value={bulkFacetValues}
+                    onChange={(event) => setBulkFacetValues(event.target.value)}
+                    placeholder="charger, phone"
+                  />
+                </div>
+              </div>
+              {bulkNotice ? (
+                <p role="status" className="text-[11px] text-slate-600">
+                  {bulkNotice}
+                </p>
+              ) : null}
+              <Button
+                type="button"
+                size="sm"
+                className="w-full"
+                disabled={bulkPending || checkedIds.size === 0}
+                onClick={applyBulk}
+              >
+                {bulkPending ? "Đang áp dụng..." : `Áp dụng cho ${checkedIds.size} clip`}
+              </Button>
+            </CardContent>
+          </Card>
+
+          {/* Upload queue */}
+          <Card>
+            <CardHeader className="py-3">
+              <CardTitle className="flex items-center gap-1.5 text-sm">
+                <Upload className="h-3.5 w-3.5 text-indigo-600" />
+                Hàng đợi upload nhiều file
+              </CardTitle>
+              <CardDescription>
+                Upload xong tự mở clip đầu tiên; lưu &amp; Ctrl+Enter để sang clip kế.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-2">
+              <Input
+                aria-label="Chọn nhiều file video"
+                type="file"
+                accept="video/*"
+                multiple
+                onChange={(event) => {
+                  const picked = Array.from(event.target.files ?? []);
+                  setQueue((prev) => [...prev, ...picked]);
+                  event.target.value = "";
+                }}
+              />
+              {queue.length > 0 ? (
+                <ul className="max-h-32 space-y-1 overflow-y-auto text-[11px]">
+                  {queue.map((file) => (
+                    <li key={`${file.name}-${file.size}`} className="flex items-center justify-between gap-2">
+                      <span className="truncate text-slate-600">{file.name}</span>
+                      <button
+                        type="button"
+                        onClick={() => setQueue((prev) => prev.filter((candidate) => candidate !== file))}
+                        className="cursor-pointer text-rose-600 hover:underline"
+                      >
+                        Bỏ
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+              {queueError ? <Alert variant="error" message={queueError} /> : null}
+              {queueNotice ? <Alert variant="success" message={queueNotice} /> : null}
+              <Button
+                type="button"
+                size="sm"
+                className="w-full"
+                disabled={queue.length === 0 || queueBusy}
+                onClick={startQueue}
+              >
+                {queueBusy ? "Đang tải lên..." : `Tải ${queue.length} clip`}
+              </Button>
+            </CardContent>
+          </Card>
+
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="w-full"
+            onClick={() => setShowTestQuery((prev) => !prev)}
+            aria-expanded={showTestQuery}
+          >
+            <Search className="h-3.5 w-3.5" />
+            {showTestQuery ? "Ẩn panel Test query" : "Mở panel Test query"}
+          </Button>
+        </div>
+
+        {/* Editor column */}
+        <div className="xl:col-span-8">
+          {!selectedItem || !descriptor ? (
+            <EmptyState
+              icon={<Camera className="h-10 w-10" />}
+              title="Chọn một clip để nhập metadata"
+              description="Form hai cột: proxy + mô tả gốc bên trái, canonical tiếng Anh + lint/completeness bên phải."
+            />
+          ) : (
+            <DescriptorEditorForm
+              item={selectedItem}
+              descriptor={descriptor}
+              loading={descriptorQuery.isLoading}
+              saving={saveMutation.isPending}
+              error={editorError}
+              notice={editorNotice}
+              showCanonical={effectiveShowCanonical}
+              canonicalLocked={descriptor.original.lang === "vi"}
+              onToggleCanonical={setShowCanonical}
+              onChange={(next) => {
+                setDescriptor(next);
+                setEditorNotice(null);
+              }}
+              onSave={handleSave}
+              onSaveAndNext={handleSaveAndNext}
+              onCanonicalize={handleCanonicalize}
+              canonicalizePending={canonicalizePending}
+              onCopyPrevious={handleCopyPrevious}
+              canCopyPrevious={items.findIndex((item) => item.id === selectedId) > 0}
+              rightSlot={
+                <div className="space-y-3">
+                  <LintAndCompletenessPanel descriptor={descriptor} />
+                  {selectedItem ? (
+                    <CompletenessSummary item={selectedItem} descriptor={descriptor} />
+                  ) : null}
+                </div>
+              }
+            />
+          )}
+
+          {showTestQuery ? (
+            <div className="mt-3">
+              <TestQueryPanel
+                onRun={runTestQuery}
+                onOpenCandidate={(footageId) => {
+                  const target = items.find((item) => item.id === footageId);
+                  if (target) openItem(target);
+                }}
+              />
+            </div>
+          ) : null}
+        </div>
       </div>
     </div>
   );
+}
+
+function CompletenessSummary({
+  item,
+  descriptor,
+}: {
+  item: FootageItemDTO;
+  descriptor: FootageDescriptorV2;
+}) {
+  const score = itemCompleteness(item);
+  return (
+    <Card>
+      <CardContent className="space-y-2 py-3">
+        <div className="flex items-center justify-between text-[11px]">
+          <span className="flex items-center gap-1 font-semibold text-slate-700">
+            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
+            Tình trạng clip
+          </span>
+          <span className="text-slate-500">{formatDuration(item.duration_s)}</span>
+        </div>
+        <CompletenessBar score={score} />
+        <div className="flex flex-wrap items-center gap-1">
+          <Badge tone="neutral">Index: {INDEX_STATUS_LABELS[item.index_status]}</Badge>
+          <Badge tone={item.descriptor?.canonical_reviewed ? "emerald" : "amber"}>
+            Canonical {descriptor.canonical_reviewed ? "đã duyệt" : "chưa duyệt"}
+          </Badge>
+          {item.usage_count > 0 ? <Badge tone="sky">Dùng {item.usage_count} lần</Badge> : null}
+          {item.metadata_suspect ? (
+            <Badge tone="violet">
+              <AlertTriangle className="h-3 w-3" /> Metadata nghi vấn
+            </Badge>
+          ) : null}
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+function formatError(error: unknown): string {
+  if (error instanceof ApiError) {
+    if (error.details.length > 0) {
+      return `${error.message} (${error.details
+        .slice(0, 3)
+        .map((detail) => [detail.field, detail.reason].filter(Boolean).join(": "))
+        .join("; ")})`;
+    }
+    return error.message;
+  }
+  return error instanceof Error ? error.message : "Đã xảy ra lỗi không xác định.";
 }

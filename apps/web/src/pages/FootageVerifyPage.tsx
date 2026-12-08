@@ -16,6 +16,7 @@ import type {
   Orientation,
   SceneFootageDTO,
   SceneSearchResult,
+  SceneVisualQueryV2,
 } from "@/api/types";
 import { CoverageBadge, SelectionSourceBadge } from "@/components/StatusBadge";
 import { WorkflowStepper } from "@/components/WorkflowStepper";
@@ -60,7 +61,9 @@ export function FootageVerifyPage() {
 
   const [selectedSceneId, setSelectedSceneId] = useState<string>("");
   const [searchResultsMap, setSearchResultsMap] = useState<Record<string, SceneSearchResult>>({});
-  const [queryEdits, setQueryEdits] = useState<Record<string, FootageQueryV0>>({});
+  const [queryEdits, setQueryEdits] = useState<Record<string, FootageQueryV0 | SceneVisualQueryV2>>(
+    {},
+  );
   const [trimMap, setTrimMap] = useState<Record<string, { in_s: number; out_s: number }>>({});
   const [actionError, setActionError] = useState<string | null>(null);
 
@@ -83,7 +86,7 @@ export function FootageVerifyPage() {
     [scenes, selectedSceneId],
   );
 
-  const activeQuery: FootageQueryV0 | null = useMemo(() => {
+  const activeQuery: FootageQueryV0 | SceneVisualQueryV2 | null = useMemo(() => {
     if (!activeScene) return null;
     return queryEdits[activeScene.scene_id] ?? activeScene.footage_query;
   }, [activeScene, queryEdits]);
@@ -104,8 +107,13 @@ export function FootageVerifyPage() {
   });
 
   const singleSearchMutation = useMutation({
-    mutationFn: ({ sceneId, query }: { sceneId: string; query: FootageQueryV0 }) =>
-      api.searchSingleScene(projectId, sceneId, { query, top_k: 6 }),
+    mutationFn: ({
+      sceneId,
+      query,
+    }: {
+      sceneId: string;
+      query: FootageQueryV0 | SceneVisualQueryV2;
+    }) => api.searchSingleScene(projectId, sceneId, { query, top_k: 6 }),
     onSuccess: (res) => {
       setSearchResultsMap((prev) => ({ ...prev, [res.scene_id]: res }));
       setActionError(null);
@@ -158,6 +166,7 @@ export function FootageVerifyPage() {
 
   const updateActiveQuery = (patch: Partial<FootageQueryV0>) => {
     if (!activeScene || !activeQuery) return;
+    if (activeQuery.schema_version !== "0.1") return;
     setQueryEdits((prev) => ({
       ...prev,
       [activeScene.scene_id]: {

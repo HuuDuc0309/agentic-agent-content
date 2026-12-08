@@ -298,6 +298,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/footage/search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Search Library Footage */
+        post: operations["search_library_footage_api_footage_search_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/footage/reindex": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Trigger Library Reindex */
+        post: operations["trigger_library_reindex_api_footage_reindex_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/footage/reindex/{run_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Library Reindex Run */
+        get: operations["get_library_reindex_run_api_footage_reindex__run_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/footage/{footage_id}": {
         parameters: {
             query?: never;
@@ -316,7 +367,25 @@ export interface paths {
         patch: operations["patch_library_footage_api_footage__footage_id__patch"];
         trace?: never;
     };
-    "/api/footage/search": {
+    "/api/footage/{footage_id}/descriptor": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Library Descriptor */
+        get: operations["get_library_descriptor_api_footage__footage_id__descriptor_get"];
+        /** Put Library Descriptor */
+        put: operations["put_library_descriptor_api_footage__footage_id__descriptor_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/footage/{footage_id}/canonicalize": {
         parameters: {
             query?: never;
             header?: never;
@@ -325,8 +394,8 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Search Library Footage */
-        post: operations["search_library_footage_api_footage_search_post"];
+        /** Canonicalize Library Footage */
+        post: operations["canonicalize_library_footage_api_footage__footage_id__canonicalize_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -462,6 +531,47 @@ export interface components {
             /** Metadata */
             metadata: string;
         };
+        /** CanonicalText */
+        CanonicalText: {
+            /** Visual */
+            visual: string;
+            /** Subjects */
+            subjects?: string[];
+            /** Actions */
+            actions?: string[];
+            /**
+             * Setting
+             * @default
+             */
+            setting: string;
+            /** Keywords */
+            keywords: string[];
+        };
+        /** CanonicalizeRequest */
+        CanonicalizeRequest: {
+            original: components["schemas"]["OriginalText"];
+            /** Topic Tags */
+            topic_tags?: string[];
+        };
+        /** CanonicalizeResponse */
+        CanonicalizeResponse: {
+            canonical: components["schemas"]["CanonicalText"];
+            /**
+             * Canonical Source
+             * @default auto_translated
+             * @enum {string}
+             */
+            canonical_source: "user" | "auto_translated" | "vlm_suggested";
+            /**
+             * Canonical Reviewed
+             * @default false
+             */
+            canonical_reviewed: boolean;
+            /** Warnings */
+            warnings?: {
+                [key: string]: unknown;
+            }[];
+        };
         /** ChatRequest */
         ChatRequest: {
             /** Message */
@@ -507,6 +617,45 @@ export interface components {
             /** Match Reasons */
             match_reasons?: string[];
         };
+        /** FootageDescriptorV2 */
+        FootageDescriptorV2: {
+            /**
+             * Schema Version
+             * @default 0.2
+             * @constant
+             */
+            schema_version: "0.2";
+            canonical: components["schemas"]["CanonicalText"];
+            original: components["schemas"]["OriginalText"];
+            /** @default unknown */
+            shot_type: components["schemas"]["ShotType"];
+            /** @default unknown */
+            mood: components["schemas"]["MoodType"];
+            /**
+             * On Screen Text
+             * @default
+             */
+            on_screen_text: string;
+            /** Topic Tags */
+            topic_tags?: string[];
+            /** Facets */
+            facets?: {
+                [key: string]: string[];
+            };
+            /**
+             * Canonical Source
+             * @default user
+             * @enum {string}
+             */
+            canonical_source: "user" | "auto_translated" | "vlm_suggested";
+            /**
+             * Canonical Reviewed
+             * @default false
+             */
+            canonical_reviewed: boolean;
+            /** Segments */
+            segments?: components["schemas"]["SegmentOverride"][];
+        };
         /** FootageItemDTO */
         FootageItemDTO: {
             /** Id */
@@ -532,6 +681,26 @@ export interface components {
             /** @default library */
             source: components["schemas"]["SelectionSource"];
             metadata: components["schemas"]["FootageMetadataV0"];
+            descriptor?: components["schemas"]["FootageDescriptorV2"] | null;
+            /** @default none */
+            index_status: components["schemas"]["IndexStatus"];
+            /**
+             * Needs Review
+             * @default false
+             */
+            needs_review: boolean;
+            /**
+             * Metadata Suspect
+             * @default false
+             */
+            metadata_suspect: boolean;
+            /** Completeness */
+            completeness?: number | null;
+            /**
+             * Usage Count
+             * @default 0
+             */
+            usage_count: number;
             /**
              * Is Active
              * @default true
@@ -631,6 +800,11 @@ export interface components {
                 [key: string]: unknown;
             };
         };
+        /**
+         * IndexStatus
+         * @enum {string}
+         */
+        IndexStatus: "none" | "pending" | "indexed" | "stale" | "failed";
         /** ManifestDTO */
         ManifestDTO: {
             /** Id */
@@ -711,10 +885,37 @@ export interface components {
          */
         MessageRole: "user" | "assistant" | "system";
         /**
+         * MoodType
+         * @enum {string}
+         */
+        MoodType: "calm" | "energetic" | "warm" | "serious" | "playful" | "dramatic" | "neutral" | "unknown";
+        /**
          * Orientation
          * @enum {string}
          */
         Orientation: "vertical" | "horizontal" | "square";
+        /** OriginalText */
+        OriginalText: {
+            /**
+             * Lang
+             * @enum {string}
+             */
+            lang: "vi" | "en";
+            /** Title */
+            title: string;
+            /**
+             * Visual
+             * @default
+             */
+            visual: string;
+            /**
+             * Summary
+             * @default
+             */
+            summary: string;
+            /** Keywords */
+            keywords?: string[];
+        };
         /** OutlineItem */
         OutlineItem: {
             /** Scene Id */
@@ -868,6 +1069,38 @@ export interface components {
          * @enum {string}
          */
         ProjectStatus: "draft" | "scripting" | "script_approved" | "footage_review" | "footage_approved" | "done";
+        /** ReindexRunDTO */
+        ReindexRunDTO: {
+            /** Run Id */
+            run_id: string;
+            /** Scope */
+            scope: {
+                [key: string]: unknown;
+            };
+            /** Total */
+            total: number;
+            /** Done */
+            done: number;
+            /** Failed */
+            failed: number;
+            /**
+             * Started At
+             * Format: date-time
+             */
+            started_at: string;
+            /** Finished At */
+            finished_at?: string | null;
+        };
+        /** ReindexScope */
+        ReindexScope: {
+            /**
+             * Scope
+             * @enum {string}
+             */
+            scope: "stale" | "all" | "ids";
+            /** Footage Ids */
+            footage_ids?: string[];
+        };
         /** ReorderScenesRequest */
         ReorderScenesRequest: {
             /** Scene Ids */
@@ -896,6 +1129,16 @@ export interface components {
             edits?: {
                 [key: string]: unknown;
             }[];
+            /** Selected Rank */
+            selected_rank?: number | null;
+            /** Selection Via */
+            selection_via?: ("structured" | "free_text" | "more_like_this" | "browse" | "mock") | null;
+            /** Search Request Id */
+            search_request_id?: string | null;
+            /** Search Snapshot */
+            search_snapshot?: {
+                [key: string]: unknown;
+            } | null;
             /**
              * Updated At
              * Format: date-time
@@ -922,7 +1165,8 @@ export interface components {
             on_screen_text: string;
             /** Est Duration S */
             est_duration_s: number;
-            footage_query: components["schemas"]["FootageQueryV0"];
+            /** Footage Query */
+            footage_query: components["schemas"]["SceneVisualQueryV2"] | components["schemas"]["FootageQueryV0"];
             /**
              * Notes
              * @default
@@ -984,10 +1228,21 @@ export interface components {
             edits?: {
                 [key: string]: unknown;
             }[];
+            /** Selected Rank */
+            selected_rank?: number | null;
+            /** Selection Via */
+            selection_via?: ("structured" | "free_text" | "more_like_this" | "browse" | "mock") | null;
+            /** Search Request Id */
+            search_request_id?: string | null;
+            /** Search Snapshot */
+            search_snapshot?: {
+                [key: string]: unknown;
+            } | null;
         };
         /** SceneSingleSearchRequest */
         SceneSingleSearchRequest: {
-            query: components["schemas"]["FootageQueryV0"];
+            /** Query */
+            query: components["schemas"]["SceneVisualQueryV2"] | components["schemas"]["FootageQueryV0"];
             /**
              * Top K
              * @default 5
@@ -1001,14 +1256,47 @@ export interface components {
             script: components["schemas"]["ScriptDocument"];
             scene: components["schemas"]["SceneItem"];
         };
+        /** SceneVisualQueryV2 */
+        SceneVisualQueryV2: {
+            /**
+             * Schema Version
+             * @default 0.2
+             * @constant
+             */
+            schema_version: "0.2";
+            /** Visual */
+            visual: string;
+            /** Alt Visuals */
+            alt_visuals?: string[];
+            /** Subjects */
+            subjects?: string[];
+            /** Actions */
+            actions?: string[];
+            /**
+             * Setting
+             * @default
+             */
+            setting: string;
+            /** Keywords */
+            keywords?: string[];
+            shot_type?: components["schemas"]["ShotType"] | null;
+            mood?: components["schemas"]["MoodType"] | null;
+            /** Must Have */
+            must_have?: string[];
+            /** Avoid */
+            avoid?: string[];
+            /** Min Duration S */
+            min_duration_s?: number | null;
+            orientation?: components["schemas"]["Orientation"] | null;
+        };
         /** ScriptDocument */
         ScriptDocument: {
             /**
              * Schema Version
-             * @default 0.1
-             * @constant
+             * @default 0.2
+             * @enum {string}
              */
-            schema_version: "0.1";
+            schema_version: "0.1" | "0.2";
             /**
              * Hook
              * @default
@@ -1069,11 +1357,61 @@ export interface components {
              */
             created_at: string;
         };
+        /** SearchProfileV1 */
+        SearchProfileV1: {
+            /**
+             * Schema Version
+             * @default 0.2
+             * @constant
+             */
+            schema_version: "0.2";
+            /** Preferred Terms */
+            preferred_terms?: string[];
+            /** Avoid Default */
+            avoid_default?: string[];
+            /** Boost Topic Tags */
+            boost_topic_tags?: string[];
+            /** Default Shot Types */
+            default_shot_types?: components["schemas"]["ShotType"][];
+            /** Facet Keys */
+            facet_keys?: string[];
+            /**
+             * Orientation Mode
+             * @default prefer
+             * @enum {string}
+             */
+            orientation_mode: "prefer" | "strict";
+            /** Legacy Hints */
+            legacy_hints?: {
+                [key: string]: unknown;
+            };
+        };
+        /** SegmentOverride */
+        SegmentOverride: {
+            /** Segment Id */
+            segment_id: string;
+            /** Start S */
+            start_s: number;
+            /** End S */
+            end_s: number;
+            /**
+             * Visual Override
+             * @default
+             */
+            visual_override: string;
+            /** Keywords Extra */
+            keywords_extra?: string[];
+        };
         /**
          * SelectionSource
          * @enum {string}
          */
         SelectionSource: "library" | "ai_generated" | "mock";
+        /**
+         * ShotType
+         * @enum {string}
+         */
+        ShotType: "extreme_close_up" | "close_up" | "medium" | "wide" | "aerial" | "pov" | "screen_capture" | "unknown";
         /** ToolCallRecord */
         ToolCallRecord: {
             /** Tool Use Id */
@@ -1096,9 +1434,9 @@ export interface components {
             /**
              * Schema Version
              * @default 0.1
-             * @constant
+             * @enum {string}
              */
-            schema_version: "0.1";
+            schema_version: "0.1" | "0.2";
             /** Writing Skill */
             writing_skill: string;
             /** Structure Hint */
@@ -1111,7 +1449,7 @@ export interface components {
                 [key: string]: unknown;
             };
             /** Footage Hints */
-            footage_hints?: {
+            footage_hints?: components["schemas"]["SearchProfileV1"] | {
                 [key: string]: unknown;
             };
         };
@@ -1806,6 +2144,13 @@ export interface operations {
             query?: {
                 status?: components["schemas"]["FootageStatus"] | null;
                 orientation?: components["schemas"]["Orientation"] | null;
+                index_status?: components["schemas"]["IndexStatus"] | null;
+                needs_review?: boolean | null;
+                metadata_suspect?: boolean | null;
+                completeness_lt?: number | null;
+                shot_type?: components["schemas"]["ShotType"] | null;
+                mood?: components["schemas"]["MoodType"] | null;
+                topic_tag?: string | null;
                 limit?: number;
                 offset?: number;
             };
@@ -1855,6 +2200,103 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["FootageItemDTO"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    search_library_footage_api_footage_search_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SceneSingleSearchRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SceneSearchResult"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    trigger_library_reindex_api_footage_reindex_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReindexScope"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReindexRunDTO"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_library_reindex_run_api_footage_reindex__run_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReindexRunDTO"];
                 };
             };
             /** @description Validation Error */
@@ -1934,16 +2376,49 @@ export interface operations {
             };
         };
     };
-    search_library_footage_api_footage_search_post: {
+    get_library_descriptor_api_footage__footage_id__descriptor_get: {
         parameters: {
             query?: never;
             header?: never;
-            path?: never;
+            path: {
+                footage_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FootageDescriptorV2"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_library_descriptor_api_footage__footage_id__descriptor_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                footage_id: string;
+            };
             cookie?: never;
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["SceneSingleSearchRequest"];
+                "application/json": components["schemas"]["FootageDescriptorV2"] | components["schemas"]["FootageMetadataV0"];
             };
         };
         responses: {
@@ -1953,7 +2428,42 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["SceneSearchResult"];
+                    "application/json": components["schemas"]["FootageItemDTO"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    canonicalize_library_footage_api_footage__footage_id__canonicalize_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                footage_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CanonicalizeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CanonicalizeResponse"];
                 };
             };
             /** @description Validation Error */
