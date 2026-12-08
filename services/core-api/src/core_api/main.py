@@ -14,6 +14,7 @@ from core_api.routers import (
     footage_library,
     health,
     internal,
+    internal_footage,
     projects,
     scripts,
     topics,
@@ -71,6 +72,7 @@ def create_app() -> FastAPI:
     app.include_router(verify.router)
     app.include_router(footage_library.router)
     app.include_router(internal.router)
+    app.include_router(internal_footage.router)
 
     return app
 

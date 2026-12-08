@@ -14,6 +14,7 @@ from contracts.api import (
     FootageMetadataPatchRequest,
     FootagePresignRequest,
     FootagePresignResponse,
+    FootageVocabulary,
     ReindexRunDTO,
     ReindexScope,
     SearchBatchV2Request,
@@ -139,11 +140,26 @@ class AgentServiceClient:
             ) from exc
 
 
+# The agent proxy paths sit directly on the chat critical path, so they default to
+# a tighter timeout than regular footage-library calls (TDD §8.12 / §10.1).
+FOOTAGE_PROXY_TIMEOUT_S = 5.0
+
+
 class FootageServiceClient:
-    def __init__(self, settings: Settings) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        proxy_timeout_s: float | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
         self.base_url = settings.footage_service_url.rstrip("/")
         self.token = settings.internal_service_token
         self.timeout = httpx.Timeout(settings.internal_http_timeout_s)
+        self.proxy_timeout_s = (
+            proxy_timeout_s if proxy_timeout_s is not None else FOOTAGE_PROXY_TIMEOUT_S
+        )
+        self._transport = transport
 
     def _headers(self) -> dict[str, str]:
         return {
@@ -160,10 +176,13 @@ class FootageServiceClient:
         json_body: dict[str, Any] | None = None,
         files: Any = None,
         data: dict[str, Any] | None = None,
+        timeout: httpx.Timeout | None = None,
     ) -> httpx.Response:
         url = f"{self.base_url}{path}"
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
+            async with httpx.AsyncClient(
+                timeout=timeout or self.timeout, transport=self._transport
+            ) as client:
                 response = await client.request(
                     method,
                     url,
@@ -275,14 +294,29 @@ class FootageServiceClient:
         return FootageBatchSearchResponse.model_validate(resp.json())
 
     async def search_batch_v2(
-        self, request: SearchBatchV2Request
+        self,
+        request: SearchBatchV2Request,
+        *,
+        timeout_s: float | None = None,
     ) -> SearchBatchV2Response:
         resp = await self._request(
             "POST",
             "/internal/footage/search_batch",
             json_body=request.model_dump(mode="json"),
+            timeout=httpx.Timeout(timeout_s) if timeout_s is not None else None,
         )
         return SearchBatchV2Response.model_validate(resp.json())
+
+    async def get_vocabulary(
+        self, limit_per_group: int = 30, *, timeout_s: float | None = None
+    ) -> FootageVocabulary:
+        resp = await self._request(
+            "GET",
+            "/internal/footage/vocabulary",
+            params={"limit_per_group": limit_per_group},
+            timeout=httpx.Timeout(timeout_s) if timeout_s is not None else None,
+        )
+        return FootageVocabulary.model_validate(resp.json())
 
     async def presign(self, request: FootagePresignRequest) -> FootagePresignResponse:
         resp = await self._request(
