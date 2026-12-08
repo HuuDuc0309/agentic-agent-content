@@ -13,10 +13,16 @@ Responsibilities
   ``latency_ms``, ``stages_run`` and ``stages_skipped``; narration is never
   written to stdout.
 
+T2-FT-01 adds the two zero-LLM read paths from TDD §9.1/§10.1:
+
+* ``similar`` / ``mode='more_like_this'`` reuses the stored ``primary``
+  embedding and English keywords of a seed clip as the dense/sparse query, so
+  no embedding or LLM call is made at request time.
+* ``vocabulary`` delegates to :func:`footage_service.vocabulary.build_vocabulary`.
+
 Deliberately out of scope for T1-FT-04 (tracked elsewhere):
-Normalizer ``free_text`` (T2-FT-02), ``more_like_this``/``vocabulary``
-(T2-FT-01), rerank (T3-FT-01), assignment (T3-FT-02), calibrated coverage and
-``missing_terms`` (T3-FT-03).
+Normalizer ``free_text`` (T2-FT-02), rerank (T3-FT-01), assignment
+(T3-FT-02), calibrated coverage and ``missing_terms`` (T3-FT-03).
 """
 
 from __future__ import annotations
@@ -77,6 +83,7 @@ from footage_service.search.fusion import (
     fuse,
 )
 from footage_service.search.v0_adapter import SearchV0Adapter
+from footage_service.vocabulary import build_vocabulary
 
 logger = logging.getLogger(__name__)
 
@@ -103,6 +110,7 @@ class _Prepared:
     search_profile: SearchProfileV1
     free_text: str | None
     stages_skipped: dict[str, str] = field(default_factory=dict)
+    seed: _Seed | None = None
 
 
 @dataclass
@@ -111,6 +119,18 @@ class _TextTarget:
 
     terms: list[str]
     embedding_text: str
+
+
+@dataclass(frozen=True)
+class _Seed:
+    """Stored ``primary`` row of a more-like-this seed clip."""
+
+    footage_id: str
+    embedding: list[float]
+    keywords: tuple[str, ...]
+    embedding_text: str
+    shot_type: str
+    mood: str
 
 
 class HybridFootageEngine:
@@ -135,7 +155,24 @@ class HybridFootageEngine:
         request_id = f"sr_{uuid4().hex[:16]}"
         stages_run: list[str] = ["validate", "filter"]
 
-        prepared = self._prepare(req, search_profile, stages_run)
+        seed: _Seed | None = None
+        if req.mode == "more_like_this":
+            seed = await self._load_seed(req.seed_footage_id)
+            # TDD §9.1: the seed clip itself must never be a candidate.
+            req = req.model_copy(
+                update={
+                    "filters": req.filters.model_copy(
+                        update={
+                            "exclude_footage_ids": _with_seed_excluded(
+                                req.filters.exclude_footage_ids, seed.footage_id
+                            )
+                        }
+                    )
+                }
+            )
+            stages_run.append("seed")
+
+        prepared = self._prepare(req, search_profile, stages_run, seed=seed)
         await self._ensure_index_ready(req, prepared)
 
         if prepared.stages_skipped.get("hybrid"):
@@ -218,10 +255,22 @@ class HybridFootageEngine:
     async def similar(
         self, footage_id: str, filters: SearchFilters, top_k: int = 8
     ) -> SearchResult:
-        raise NotImplementedError("similar is implemented in T2-FT-01")
+        """More-like-this search from a stored clip (TDD §9.1, zero LLM calls).
+
+        The seed's saved ``primary`` vector and English keywords drive the
+        dense/sparse channels; the seed itself is excluded.
+        """
+
+        request = SearchRequest(
+            mode="more_like_this",
+            seed_footage_id=footage_id,
+            filters=filters,
+            top_k=min(max(top_k, 1), 20),
+        )
+        return await self.search(request)
 
     async def vocabulary(self, limit_per_group: int = 30) -> FootageVocabulary:
-        raise NotImplementedError("vocabulary is implemented in T2-FT-01")
+        return await build_vocabulary(self.session, limit_per_group=limit_per_group)
 
     async def record_feedback(self, fb: SearchFeedback) -> None:
         raise NotImplementedError("feedback persistence is implemented in T2-FT-03")
@@ -242,6 +291,8 @@ class HybridFootageEngine:
         req: SearchRequest,
         search_profile: SearchProfileV1 | None,
         stages_run: list[str],
+        *,
+        seed: _Seed | None = None,
     ) -> _Prepared:
         profile = search_profile or SearchProfileV1()
         parsed_query: SceneVisualQueryV2 | None = None
@@ -259,11 +310,12 @@ class HybridFootageEngine:
             )
             stages_run.append("raw_text")
         elif req.mode == "more_like_this":
-            raise AppError(
-                status_code=501,
-                code=ErrorCode.INTERNAL_ERROR,
-                message="more_like_this search is implemented in T2-FT-01",
-            )
+            if seed is None:
+                # Defensive: callers must go through ``search``/``similar``.
+                raise self._validation_error(
+                    "seed_footage_id", "seed_footage_id is required for more_like_this mode"
+                )
+            parsed_query = seed_query(seed)
         elif req.mode != "browse":
             raise self._validation_error("mode", f"unsupported mode {req.mode!r}")
 
@@ -278,6 +330,60 @@ class HybridFootageEngine:
             search_profile=profile,
             free_text=normalize_text(req.text) or None,
             stages_skipped=stages_skipped,
+            seed=seed,
+        )
+
+    async def _load_seed(self, footage_id: str | None) -> _Seed:
+        """Read the stored ``primary`` row of the seed clip, else ``404``."""
+
+        if not normalize_text(footage_id or ""):
+            raise self._validation_error(
+                "seed_footage_id", "seed_footage_id is required for more_like_this mode"
+            )
+        stmt = (
+            select(
+                IndexRow.footage_id,
+                IndexRow.embedding,
+                IndexRow.tsv_en,
+                IndexRow.embedding_text,
+                IndexRow.shot_type,
+                IndexRow.mood,
+                FootageItem.descriptor,
+            )
+            .join(FootageItem, FootageItem.id == IndexRow.footage_id)
+            .where(
+                IndexRow.footage_id == footage_id,
+                IndexRow.kind == "primary",
+                IndexRow.embedding_model == self.settings.embedding_model,
+                IndexRow.template_variant == self.settings.template_variant,
+            )
+            .limit(1)
+        )
+        row = (await self.session.execute(stmt)).first()
+        if row is None:
+            raise AppError(
+                status_code=404,
+                code=ErrorCode.NOT_FOUND,
+                message=f"No indexed primary row for footage {footage_id}",
+                details=[ErrorDetail(field="seed_footage_id", reason="SEED_NOT_INDEXED")],
+            )
+
+        values = _row_mapping(row)
+        descriptor = values.get("descriptor")
+        canonical = (descriptor or {}).get("canonical") or {}
+        keywords = tuple(
+            normalize_text(keyword)
+            for keyword in canonical.get("keywords") or ()
+            if normalize_text(keyword)
+        )
+        embedding = values.get("embedding")
+        return _Seed(
+            footage_id=str(values.get("footage_id") or footage_id),
+            embedding=_coerce_vector(embedding),
+            keywords=keywords,
+            embedding_text=str(values.get("embedding_text") or ""),
+            shot_type=str(values.get("shot_type") or "unknown"),
+            mood=str(values.get("mood") or "unknown"),
         )
 
     async def _index_exists(self) -> bool:
@@ -439,23 +545,18 @@ class HybridFootageEngine:
     async def _retrieve(self, req: SearchRequest, prepared: _Prepared) -> list[Any]:
         target = self._text_target(prepared)
         weighted_lists: list[WeightedList] = []
+        seed = prepared.seed
 
-        dense_text = target.embedding_text or prepared.free_text or ""
         dense_skip_reason: str | None = None
         if not req.smart:
             dense_skip_reason = "smart=false: sparse only"
-        elif not dense_text:
-            dense_skip_reason = "no embedding text for query"
-        else:
-            try:
-                vectors = await self.embedding.embed_query([dense_text])
-            except EmbeddingUnavailableError as exc:
-                vectors = []
-                dense_skip_reason = f"EmbeddingProvider unavailable: {exc}"
-            if vectors:
+        elif seed is not None:
+            # More-like-this reuses the stored seed vector: zero LLM, zero
+            # embedding-provider calls (TDD §9.1).
+            if seed.embedding:
                 dense_hits = await retrieval_layer.dense_retrieve(
                     self.session,
-                    vectors[0],
+                    seed.embedding,
                     prepared.resolved,
                     embedding_model=self.settings.embedding_model,
                     template_variant=self.settings.template_variant,
@@ -463,8 +564,31 @@ class HybridFootageEngine:
                 weighted_lists.append(
                     WeightedList(name="dense", weight=DENSE_WEIGHT, hits=dense_hits)
                 )
-            elif dense_skip_reason is None:
-                dense_skip_reason = "EmbeddingProvider returned no vectors"
+            else:
+                dense_skip_reason = "seed has no stored embedding"
+        else:
+            dense_text = target.embedding_text or prepared.free_text or ""
+            if not dense_text:
+                dense_skip_reason = "no embedding text for query"
+            else:
+                try:
+                    vectors = await self.embedding.embed_query([dense_text])
+                except EmbeddingUnavailableError as exc:
+                    vectors = []
+                    dense_skip_reason = f"EmbeddingProvider unavailable: {exc}"
+                if vectors:
+                    dense_hits = await retrieval_layer.dense_retrieve(
+                        self.session,
+                        vectors[0],
+                        prepared.resolved,
+                        embedding_model=self.settings.embedding_model,
+                        template_variant=self.settings.template_variant,
+                    )
+                    weighted_lists.append(
+                        WeightedList(name="dense", weight=DENSE_WEIGHT, hits=dense_hits)
+                    )
+                elif dense_skip_reason is None:
+                    dense_skip_reason = "EmbeddingProvider returned no vectors"
 
         if dense_skip_reason is not None:
             prepared.stages_skipped["dense"] = dense_skip_reason
@@ -481,7 +605,9 @@ class HybridFootageEngine:
                 WeightedList(name="sparse_en", weight=SPARSE_EN_WEIGHT, hits=en_hits)
             )
 
-        if prepared.free_text:
+        # The original-language channel is only meaningful for free text; a
+        # more_like_this request has no user sentence to match against.
+        if prepared.free_text and req.mode != "more_like_this":
             orig_hits = await retrieval_layer.sparse_orig_retrieve(
                 self.session,
                 prepared.free_text,
@@ -735,8 +861,78 @@ def _safe_payload(req: SearchRequest) -> dict[str, Any]:
     return payload
 
 
+_SEED_COLUMNS = (
+    "footage_id",
+    "embedding",
+    "tsv_en",
+    "embedding_text",
+    "shot_type",
+    "mood",
+    "descriptor",
+)
+
+
+def _row_mapping(row: Any) -> dict[str, Any]:
+    """Read a selected-column row as a mapping (Row, tuple, dict or object)."""
+
+    if isinstance(row, dict):
+        return row
+    mapping = getattr(row, "_mapping", None)
+    if mapping is not None:
+        return dict(mapping)
+    if isinstance(row, (tuple, list)):
+        return dict(zip(_SEED_COLUMNS, row, strict=False))
+    return dict(getattr(row, "__dict__", {}))
+
+
+def _coerce_vector(value: Any) -> list[float]:
+    """Normalize a pgvector read-back to ``list[float]``.
+
+    asyncpg may hand back the literal ``"[0.1,0.2,...]"`` text rather than a
+    sequence; ``dense_retrieve`` only needs a list of floats.
+    """
+
+    if value is None:
+        return []
+    if isinstance(value, str):
+        stripped = value.strip().strip("[]")
+        return [float(item) for item in stripped.split(",") if item.strip()]
+    return [float(item) for item in value]
+
+
+def _with_seed_excluded(existing: list[str], seed_id: str) -> list[str]:
+    """Return ``exclude_footage_ids`` guaranteed to contain the seed clip."""
+
+    excluded = [str(item) for item in existing if str(item) != seed_id]
+    excluded.append(seed_id)
+    return excluded
+
+
+def seed_query(seed: _Seed) -> SceneVisualQueryV2:
+    """Build the query a more-like-this request runs with (TDD §9.1).
+
+    ``visual``/``keywords``/``shot_type``/``mood`` come straight from the seed's
+    stored descriptor so the same sparse and boost channels apply without any
+    LLM normalization.
+    """
+
+    visual = normalize_text(seed.embedding_text)
+    if len(visual) < 10:
+        visual = f"Footage clip {seed.footage_id} showing a similar scene."
+    keywords = [keyword for keyword in seed.keywords if keyword][:8]
+    if not keywords:
+        keywords = [visual[:60]]
+    return SceneVisualQueryV2(
+        visual=visual[:400],
+        keywords=keywords,
+        shot_type=_enum(ShotType, seed.shot_type),
+        mood=_enum(MoodType, seed.mood),
+    )
+
+
 __all__ = [
     "CONTRACT_VERSION",
     "HybridFootageEngine",
     "HybridSearchDependencies",
+    "seed_query",
 ]

@@ -14,6 +14,7 @@ from contracts.api import (
     FootageMetadataPatchRequest,
     FootagePresignRequest,
     FootagePresignResponse,
+    FootageVocabulary,
     IndexStatusDTO,
     ReindexRunDTO,
     ReindexScope,
@@ -48,6 +49,7 @@ from footage_service.providers.llm import AnthropicLLMProvider
 from footage_service.s3 import S3Storage, extract_file_extension, get_s3
 from footage_service.search import FootageSearchEngine, build_engine
 from footage_service.search.v0_adapter import SearchV0Adapter
+from footage_service.vocabulary import build_vocabulary
 
 logger = logging.getLogger(__name__)
 
@@ -353,7 +355,9 @@ async def search_footage(
     v0.1 payloads always use :class:`SearchV0Adapter` (MVP 1 contract, used by
     core-api during the migration).  v0.2 payloads use the engine selected by
     ``ENGINE_IMPL``; ``manual`` requests degrade to the v0 adapter when no
-    matching ``index_rows`` exist (TDD §8.13).
+    matching ``index_rows`` exist (TDD §8.13).  ``mode='more_like_this'`` takes
+    the same route and reuses the seed clip's stored vector/keywords with no
+    LLM call (TDD §9.1).
     """
 
     if not _is_v2_search_payload(payload):
@@ -438,6 +442,20 @@ async def get_reindex_run(
         started_at=run.started_at,
         finished_at=run.finished_at,
     )
+
+
+@router.get("/vocabulary", response_model=FootageVocabulary)
+async def get_vocabulary(
+    session: Annotated[AsyncSession, Depends(get_db)],
+    limit_per_group: Annotated[int, Query(ge=1, le=100)] = 30,
+) -> FootageVocabulary:
+    """Corpus vocabulary for the Content Agent (TDD §10.1).
+
+    Registered before ``GET /{footage_id}`` so ``vocabulary`` is not captured as
+    a footage id.
+    """
+
+    return await build_vocabulary(session, limit_per_group=limit_per_group)
 
 
 @router.get("/{footage_id}", response_model=FootageItemDTO)
