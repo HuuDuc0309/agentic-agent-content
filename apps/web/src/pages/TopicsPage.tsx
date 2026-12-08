@@ -1,8 +1,14 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowDown, ArrowUp, FileText, Layers, Plus, Save, Sparkles, Trash2 } from "lucide-react";
+import { ArrowDown, ArrowUp, FileText, Film, Layers, Plus, Save, Sparkles, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { api } from "@/api/client";
-import type { ExtraFieldDef, ExtraFieldType, TopicConfig, TopicDTO } from "@/api/types";
+import type {
+  ExtraFieldDef,
+  ExtraFieldType,
+  SearchProfileV1,
+  TopicConfig,
+  TopicDTO,
+} from "@/api/types";
 import { Alert } from "@/components/ui/Alert";
 import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
@@ -19,7 +25,16 @@ import { Label } from "@/components/ui/Label";
 import { Select } from "@/components/ui/Select";
 import { Spinner } from "@/components/ui/Spinner";
 import { Textarea } from "@/components/ui/Textarea";
+import { SearchProfileEditor } from "@/components/topics/SearchProfileEditor";
+import {
+  buildSearchProfile,
+  emptySearchProfile,
+  hasProfileContent,
+  parseFootageHints,
+} from "@/lib/searchProfile";
 import { EXTRA_FIELD_KEY_REGEX, formatDateTime, parseTagsInput, slugifyKey } from "@/lib/utils";
+
+type TopicFormTab = "content" | "footage";
 
 interface TopicFormState {
   name: string;
@@ -31,6 +46,10 @@ interface TopicFormState {
   min_scene_dur: number;
   max_scene_dur: number;
   extra_fields: ExtraFieldDef[];
+  search_profile: SearchProfileV1;
+  legacy_hints: Record<string, unknown>;
+  /** Stored topic already uses `footage_hints` as a v0.2 SearchProfileV1. */
+  profile_structured: boolean;
 }
 
 function emptyTopicForm(): TopicFormState {
@@ -44,11 +63,15 @@ function emptyTopicForm(): TopicFormState {
     min_scene_dur: 2,
     max_scene_dur: 10,
     extra_fields: [],
+    search_profile: emptySearchProfile(),
+    legacy_hints: {},
+    profile_structured: false,
   };
 }
 
 function topicToForm(topic: TopicDTO): TopicFormState {
   const [minDur, maxDur] = topic.config.scene_rules.scene_duration_range_s;
+  const parsedHints = parseFootageHints(topic.config.footage_hints);
   return {
     name: topic.name,
     is_active: topic.is_active,
@@ -59,7 +82,23 @@ function topicToForm(topic: TopicDTO): TopicFormState {
     min_scene_dur: minDur,
     max_scene_dur: maxDur,
     extra_fields: topic.config.extra_fields.map((f) => ({ ...f, options: [...f.options] })),
+    search_profile: parsedHints.profile,
+    legacy_hints: parsedHints.legacyHints,
+    profile_structured: parsedHints.structured,
   };
+}
+
+/**
+ * Only write `footage_hints` (and lift `TopicConfig` to v0.2) when the operator
+ * actually configured something or the topic already carries hints. Saving an
+ * unrelated field on a v0.1 topic keeps it v0.1.
+ */
+function shouldPersistSearchProfile(form: TopicFormState): boolean {
+  return (
+    form.profile_structured ||
+    Object.keys(form.legacy_hints).length > 0 ||
+    hasProfileContent(form.search_profile)
+  );
 }
 
 export function TopicsPage() {
@@ -67,6 +106,7 @@ export function TopicsPage() {
   const [editingTopicId, setEditingTopicId] = useState<string | null>(null);
   const [form, setForm] = useState<TopicFormState>(emptyTopicForm);
   const [newHintInput, setNewHintInput] = useState("");
+  const [activeTab, setActiveTab] = useState<TopicFormTab>("content");
   const [validationError, setValidationError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
@@ -77,8 +117,9 @@ export function TopicsPage() {
 
   const saveMutation = useMutation({
     mutationFn: async () => {
+      const persistProfile = shouldPersistSearchProfile(form);
       const config: TopicConfig = {
-        schema_version: "0.1",
+        schema_version: persistProfile ? "0.2" : "0.1",
         writing_skill: form.writing_skill.trim(),
         structure_hint: form.structure_hint.map((s) => s.trim()).filter(Boolean),
         scene_rules: {
@@ -94,7 +135,9 @@ export function TopicsPage() {
           options: f.type === "select" ? f.options.map((o) => o.trim()).filter(Boolean) : [],
         })),
         kb_scope: {},
-        footage_hints: {},
+        footage_hints: persistProfile
+          ? buildSearchProfile(form.search_profile, form.legacy_hints)
+          : {},
       };
 
       if (editingTopicId) {
@@ -121,6 +164,7 @@ export function TopicsPage() {
   const startNewTopic = () => {
     setEditingTopicId(null);
     setForm(emptyTopicForm());
+    setActiveTab("content");
     setValidationError(null);
     setSuccessMsg(null);
   };
@@ -176,8 +220,12 @@ export function TopicsPage() {
           options: ["TikTok", "YouTube Shorts", "Facebook Reels"],
         },
       ],
+      search_profile: form.search_profile,
+      legacy_hints: form.legacy_hints,
+      profile_structured: form.profile_structured,
     });
     setValidationError(null);
+    setActiveTab("footage");
   };
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -398,6 +446,36 @@ export function TopicsPage() {
                   <Alert variant="success" message={successMsg} onDismiss={() => setSuccessMsg(null)} />
                 ) : null}
 
+                <div role="tablist" aria-label="Nhóm cấu hình Topic" className="flex gap-1 border-b border-slate-200">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeTab === "content"}
+                    onClick={() => setActiveTab("content")}
+                    className={`px-4 py-2 text-sm font-medium border-b-2 -mb-px ${
+                      activeTab === "content"
+                        ? "border-indigo-600 text-indigo-600"
+                        : "border-transparent text-slate-500 hover:text-slate-900"
+                    }`}
+                  >
+                    Nội dung
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeTab === "footage"}
+                    onClick={() => setActiveTab("footage")}
+                    className={`inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium border-b-2 -mb-px ${
+                      activeTab === "footage"
+                        ? "border-indigo-600 text-indigo-600"
+                        : "border-transparent text-slate-500 hover:text-slate-900"
+                    }`}
+                  >
+                    <Film className="h-3.5 w-3.5" />
+                    Tìm footage
+                  </button>
+                </div>
+
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
                   <div className="sm:col-span-2">
                     <Label htmlFor="topic-name" required>
@@ -426,6 +504,17 @@ export function TopicsPage() {
                   ) : null}
                 </div>
 
+                {activeTab === "footage" ? (
+                  <SearchProfileEditor
+                    profile={form.search_profile}
+                    legacyHints={form.legacy_hints}
+                    topicName={form.name}
+                    topicVersion={null}
+                    onChange={(search_profile) => setForm((p) => ({ ...p, search_profile }))}
+                  />
+                ) : null}
+
+                <div className={activeTab === "content" ? "space-y-5" : "hidden"}>
                 {/* Writing skill Markdown */}
                 <div>
                   <Label htmlFor="writing-skill" required>
@@ -705,6 +794,7 @@ export function TopicsPage() {
                       })}
                     </div>
                   )}
+                </div>
                 </div>
               </CardContent>
             </Card>
