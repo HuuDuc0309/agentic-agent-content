@@ -384,7 +384,11 @@ async def search_footage(
             ),
             details=[ErrorDetail(field="engine_impl", reason="V0_ENGINE_SELECTED")],
         )
-    return await engine.search(request)
+    try:
+        return await engine.search(request)
+    finally:
+        # Layer 0 may lazily build an Anthropic client; release it per request.
+        await engine.aclose()
 
 
 def _search_validation_error(exc: ValidationError) -> AppError:

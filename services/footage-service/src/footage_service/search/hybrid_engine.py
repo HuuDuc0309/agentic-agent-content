@@ -20,8 +20,19 @@ T2-FT-01 adds the two zero-LLM read paths from TDD §9.1/§10.1:
   no embedding or LLM call is made at request time.
 * ``vocabulary`` delegates to :func:`footage_service.vocabulary.build_vocabulary`.
 
-Deliberately out of scope for T1-FT-04 (tracked elsewhere):
-Normalizer ``free_text`` (T2-FT-02), rerank (T3-FT-01), assignment
+T2-FT-02 adds layers 0/1/3:
+
+* Layer 0 (:mod:`footage_service.search.normalizer`) turns ``free_text`` into a
+  :class:`SceneVisualQueryV2`, with ``fast_raw``/``smart=False`` raw paths and a
+  raw-path fallback when the LLM fails or times out.
+* Layer 1 validates ``structured`` queries with the shared
+  ``validate_footage_query`` (``422`` per ``MVP-2-CONTRACT.md`` §4) and folds
+  ``SearchProfileV1.avoid_default`` into the parsed query.
+* Layer 3 (behind ``ENABLE_MULTI_QUERY``) embeds ``[visual] + alt_visuals`` in
+  one batch call and fuses the dense lists at weights ``1.0 / 0.6 / 0.6``.
+* ``mode='browse'`` lists filtered clips by ``created_at DESC`` without vectors.
+
+Deliberately out of scope (tracked elsewhere): rerank (T3-FT-01), assignment
 (T3-FT-02), calibrated coverage and ``missing_terms`` (T3-FT-03).
 """
 
@@ -54,7 +65,13 @@ from contracts.enums import (
     ShotType,
 )
 from contracts.errors import ErrorDetail
-from contracts.footage_utils import normalize_text, render_embedding_text
+from contracts.footage_utils import (
+    normalize_keywords,
+    normalize_list,
+    normalize_text,
+    render_embedding_text,
+    validate_footage_query,
+)
 from contracts.models import (
     FootageDescriptorV2,
     FootageQueryV0,
@@ -71,18 +88,22 @@ from footage_service.providers.embedding import (
     EmbeddingProvider,
     EmbeddingUnavailableError,
 )
+from footage_service.providers.llm import LLMProvider
 from footage_service.s3 import S3Storage
 from footage_service.search import boost as boost_layer
 from footage_service.search import filters as filter_layer
 from footage_service.search import retrieval as retrieval_layer
 from footage_service.search.fusion import (
+    DENSE_ALT_WEIGHT,
     DENSE_WEIGHT,
     SPARSE_EN_WEIGHT,
     SPARSE_ORIG_WEIGHT,
     WeightedList,
     fuse,
 )
+from footage_service.search.normalizer import Normalizer
 from footage_service.search.v0_adapter import SearchV0Adapter
+from footage_service.text_prep import tokenize
 from footage_service.vocabulary import build_vocabulary
 
 logger = logging.getLogger(__name__)
@@ -91,6 +112,12 @@ CONTRACT_VERSION = "0.2"
 GOOD_COVERAGE_THRESHOLD = 0.5
 # Modes/profiles that must have a usable v0.2 index; ``manual`` may fall back.
 INDEX_REQUIRED_MODES = {"structured", "probe"}
+# Layer 1 fold-in bound (TDD §8.2, SceneVisualQueryV2.avoid max_length=5).
+AVOID_MAX = 5
+# Layer 3 caps the number of dense query vectors at ``visual`` + 2 alt visuals.
+MULTI_QUERY_MAX_VARIANTS = 3
+# TDD §8.4: primary 1.0, each alt variant 0.6.
+MULTI_QUERY_WEIGHTS: tuple[float, ...] = (DENSE_WEIGHT, DENSE_ALT_WEIGHT, DENSE_ALT_WEIGHT)
 
 
 @dataclass
@@ -99,6 +126,7 @@ class HybridSearchDependencies:
     settings: Settings
     embedding: EmbeddingProvider
     s3: S3Storage | None = None
+    llm: LLMProvider | None = None
 
 
 @dataclass
@@ -111,6 +139,8 @@ class _Prepared:
     free_text: str | None
     stages_skipped: dict[str, str] = field(default_factory=dict)
     seed: _Seed | None = None
+    llm_calls: list[dict[str, Any]] = field(default_factory=list)
+    llm_cost_usd: float = 0.0
 
 
 @dataclass
@@ -119,6 +149,8 @@ class _TextTarget:
 
     terms: list[str]
     embedding_text: str
+    embedding_texts: list[str] = field(default_factory=list)
+    weights: tuple[float, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -141,6 +173,8 @@ class HybridFootageEngine:
         self.settings = deps.settings
         self.embedding = deps.embedding
         self.s3 = deps.s3
+        self.llm = deps.llm
+        self._owns_llm = False
 
     # ------------------------------------------------------------------ #
     # Public API
@@ -172,8 +206,13 @@ class HybridFootageEngine:
             )
             stages_run.append("seed")
 
-        prepared = self._prepare(req, search_profile, stages_run, seed=seed)
-        await self._ensure_index_ready(req, prepared)
+        prepared = await self._prepare(
+            req, search_profile, stages_run, seed=seed
+        )
+        if req.mode != "browse":
+            # Browse lists clips straight from ``footage.items``; it does not
+            # depend on the v0.2 index (TDD §9.1).
+            await self._ensure_index_ready(req, prepared)
 
         if prepared.stages_skipped.get("hybrid"):
             result = await self._search_v0_fallback(req, request_id, prepared)
@@ -286,7 +325,7 @@ class HybridFootageEngine:
     # ------------------------------------------------------------------ #
     # Preparation / index consistency
     # ------------------------------------------------------------------ #
-    def _prepare(
+    async def _prepare(
         self,
         req: SearchRequest,
         search_profile: SearchProfileV1 | None,
@@ -294,34 +333,65 @@ class HybridFootageEngine:
         *,
         seed: _Seed | None = None,
     ) -> _Prepared:
+        """Layers 0 + 1: build the parsed query the engine ranks with."""
+
         profile = search_profile or SearchProfileV1()
         parsed_query: SceneVisualQueryV2 | None = None
         stages_skipped: dict[str, str] = {}
+        llm_calls: list[dict[str, Any]] = []
+        llm_cost_usd = 0.0
 
         if req.mode == "structured":
             if req.query is None:
                 raise self._validation_error("query", "query is required for structured mode")
-            parsed_query = req.query
+            # Layer 1: contracts validation -> 422 (MVP-2-CONTRACT.md §4).
+            self._raise_on_invalid_query(req.query)
+            parsed_query = _clean_query(_merge_avoid_default(req.query, profile))
+            stages_run.append("lint")
         elif req.mode == "free_text":
             if not normalize_text(req.text or ""):
                 raise self._validation_error("text", "text is required for free_text mode")
-            stages_skipped["normalize"] = (
-                "Normalizer (Tier 0) is implemented in T2-FT-02; raw path only"
-            )
-            stages_run.append("raw_text")
+            text = normalize_text(req.text or "")
+            if not req.smart:
+                # Smart off: sparse only, no LLM, no vector (TDD §9.2).
+                parsed_query = None
+                stages_skipped["normalize"] = "smart=false: sparse only"
+                stages_run.append("raw_text")
+            elif req.fast_raw:
+                # Fast raw: skip Normalizer & rerank; raw dense + sparse.
+                parsed_query = None
+                stages_skipped["normalize"] = "fast_raw=true: raw dense + sparse"
+                stages_skipped["rerank_b"] = "fast_raw=true"
+                stages_run.extend(["raw_text", "raw_dense"])
+            else:
+                normalizer = Normalizer(
+                    self.session,
+                    self.settings,
+                    llm=self._llm_provider(),
+                )
+                normalized = await normalizer.normalize(
+                    text,
+                    profile=profile,
+                    topic_id=req.context.topic_id,
+                )
+                llm_calls = list(normalized.llm_calls)
+                llm_cost_usd = normalized.llm_cost_usd
+                stages_skipped.update(normalized.stages_skipped)
+                if normalized.parsed_query is not None:
+                    parsed_query = _merge_avoid_default(normalized.parsed_query, profile)
+                    parsed_query = _clean_query(parsed_query)
+                    stages_run.extend(normalized.stages_run)
+                else:  # pragma: no cover - Normalizer always returns a query now
+                    stages_run.extend(["raw_text", "raw_dense"])
         elif req.mode == "more_like_this":
             if seed is None:
                 # Defensive: callers must go through ``search``/``similar``.
                 raise self._validation_error(
                     "seed_footage_id", "seed_footage_id is required for more_like_this mode"
                 )
-            parsed_query = seed_query(seed)
+            parsed_query = _merge_avoid_default(seed_query(seed), profile)
         elif req.mode != "browse":
             raise self._validation_error("mode", f"unsupported mode {req.mode!r}")
-
-        if req.mode == "structured" and parsed_query is not None:
-            if not normalize_text(parsed_query.visual):
-                raise self._validation_error("visual", "visual is required")
 
         resolved = filter_layer.resolve_filters(req, profile)
         return _Prepared(
@@ -331,7 +401,57 @@ class HybridFootageEngine:
             free_text=normalize_text(req.text) or None,
             stages_skipped=stages_skipped,
             seed=seed,
+            llm_calls=llm_calls,
+            llm_cost_usd=llm_cost_usd,
         )
+
+    @staticmethod
+    def _raise_on_invalid_query(query: SceneVisualQueryV2) -> None:
+        """Layer 1: map ``validate_footage_query`` errors to a ``422`` AppError.
+
+        The payload follows ``MVP-2-CONTRACT.md`` §4: one ``ErrorDetail`` per
+        lint error with ``field`` (the lint path) and ``reason`` (the lint code).
+        """
+
+        report = validate_footage_query(query)
+        errors = report.get("errors") or []
+        if not errors:
+            return
+        details = [
+            ErrorDetail(
+                field=str(issue.get("path") or "query"),
+                reason=str(issue.get("code") or "VALIDATION_ERROR"),
+                extra={
+                    "message": issue.get("message", ""),
+                    **({"allowed": issue["allowed"]} if "allowed" in issue else {}),
+                },
+            )
+            for issue in errors
+        ]
+        raise AppError(
+            status_code=422,
+            code=ErrorCode.VALIDATION_ERROR,
+            message="SceneVisualQueryV2 validation failed",
+            details=details,
+        )
+
+    def _llm_provider(self) -> LLMProvider:
+        if self.llm is None:
+            from footage_service.providers.llm import AnthropicLLMProvider
+
+            self.llm = AnthropicLLMProvider(self.settings)
+            self._owns_llm = True
+        return self.llm
+
+    async def aclose(self) -> None:
+        """Close the LLM client this engine created (dependency-injected ones stay open)."""
+
+        if self._owns_llm and self.llm is not None:
+            close = getattr(self.llm, "aclose", None)
+            if callable(close):
+                await close()
+            self.llm = None
+            self._owns_llm = False
 
     async def _load_seed(self, footage_id: str | None) -> _Seed:
         """Read the stored ``primary`` row of the seed clip, else ``404``."""
@@ -511,7 +631,17 @@ class HybridFootageEngine:
     def _text_target(self, prepared: _Prepared) -> _TextTarget:
         query = prepared.parsed_query
         if query is None:
-            return _TextTarget(terms=[], embedding_text=prepared.free_text or "")
+            # Raw free-text path (fast_raw / smart=False / fallback): the
+            # sentence feeds both the dense and the sparse English channels;
+            # ``tsv_orig`` is added separately in ``_retrieve`` (TDD §8.1).
+            raw = prepared.free_text or ""
+            # One term per token so the English channel ORs the words instead of
+            # demanding the whole sentence as one phrase.
+            terms = tokenize(raw)[: retrieval_layer.SPARSE_QUERY_LIMIT]
+            return _TextTarget(
+                terms=terms,
+                embedding_text=raw,
+            )
 
         terms: list[str] = []
         seen: set[str] = set()
@@ -528,18 +658,31 @@ class HybridFootageEngine:
         if not terms:
             terms = [query.visual]
 
-        embedding_text = render_embedding_text(
-            query.visual,
-            query.subjects,
-            query.actions,
-            query.setting,
-            variant=self.settings.template_variant,
-        )
+        embedding_text = _render_query_text(query, self.settings.template_variant)
+
+        # Layer 3: densify ``[visual] + alt_visuals`` (max 3 total).  The engine
+        # batch-embeds these in one ``embed_query`` call while keeping the best
+        # rank per clip during fusion (TDD §8.4).
+        embedding_texts: list[str] = []
+        weights: tuple[float, ...] = ()
+        if self.settings.enable_multi_query and query.alt_visuals:
+            variants = [query.visual, *query.alt_visuals][:MULTI_QUERY_MAX_VARIANTS]
+            embedding_texts = [
+                _render_query_text(
+                    query.model_copy(update={"visual": variant, "alt_visuals": []}),
+                    self.settings.template_variant,
+                )
+                for variant in variants
+            ]
+            weights = MULTI_QUERY_WEIGHTS[: len(embedding_texts)]
+
         # ``to_tsquery`` rejects more than 100 terms with "query is too big";
         # the contract caps these fields, but keep a hard bound for safety.
         return _TextTarget(
             terms=terms[: retrieval_layer.SPARSE_QUERY_LIMIT],
             embedding_text=embedding_text,
+            embedding_texts=embedding_texts,
+            weights=weights,
         )
 
     async def _retrieve(self, req: SearchRequest, prepared: _Prepared) -> list[Any]:
@@ -567,27 +710,38 @@ class HybridFootageEngine:
             else:
                 dense_skip_reason = "seed has no stored embedding"
         else:
-            dense_text = target.embedding_text or prepared.free_text or ""
-            if not dense_text:
+            # Layer 3/4: one batch ``embed_query`` call for the primary vector
+            # plus any alt visuals, then dense top-N per vector.
+            texts = target.embedding_texts or [target.embedding_text or prepared.free_text or ""]
+            texts = [text for text in texts if text]
+            if not texts:
                 dense_skip_reason = "no embedding text for query"
             else:
                 try:
-                    vectors = await self.embedding.embed_query([dense_text])
+                    vectors = await self.embedding.embed_query(texts)
                 except EmbeddingUnavailableError as exc:
                     vectors = []
                     dense_skip_reason = f"EmbeddingProvider unavailable: {exc}"
-                if vectors:
+                if len(vectors) > len(texts):
+                    vectors = vectors[: len(texts)]
+                for index, vector in enumerate(vectors):
+                    name = "dense" if index == 0 else f"dense_alt_{index}"
+                    weight = (
+                        target.weights[index]
+                        if index < len(target.weights)
+                        else DENSE_ALT_WEIGHT
+                    )
                     dense_hits = await retrieval_layer.dense_retrieve(
                         self.session,
-                        vectors[0],
+                        vector,
                         prepared.resolved,
                         embedding_model=self.settings.embedding_model,
                         template_variant=self.settings.template_variant,
                     )
                     weighted_lists.append(
-                        WeightedList(name="dense", weight=DENSE_WEIGHT, hits=dense_hits)
+                        WeightedList(name=name, weight=weight, hits=dense_hits)
                     )
-                elif dense_skip_reason is None:
+                if not vectors and dense_skip_reason is None:
                     dense_skip_reason = "EmbeddingProvider returned no vectors"
 
         if dense_skip_reason is not None:
@@ -678,19 +832,50 @@ class HybridFootageEngine:
         return candidates
 
     async def _browse(self, req: SearchRequest, prepared: _Prepared) -> list[Candidate]:
-        """Layer-0-free browsing: apply filters, sort by recency (T2-FT-02 final)."""
+        """Browse mode: filters only, newest clips first (TDD §9.1).
+
+        No vector, no RRF, no boost.  Candidates keep ``score=1.0`` and the
+        recency order so the UI can page through the library.  Only the hard
+        filters of TDD §8.3 apply; nothing is ranked.
+        """
+
+        resolved = prepared.resolved
+        clauses: list[Any] = [
+            FootageItem.status == FootageStatus.READY.value,
+            FootageItem.is_active.is_(True),
+        ]
+        if resolved.min_duration_s is not None:
+            clauses.append(FootageItem.duration_s >= resolved.min_duration_s)
+        if resolved.strict_orientation is not None:
+            clauses.append(FootageItem.orientation == resolved.strict_orientation.value)
+        if resolved.source:
+            clauses.append(FootageItem.source.in_(list(resolved.source)))
+        if resolved.metadata_suspect is not None:
+            clauses.append(FootageItem.metadata_suspect.is_(resolved.metadata_suspect))
+        if resolved.exclude_footage_ids:
+            clauses.append(FootageItem.id.notin_(list(resolved.exclude_footage_ids)))
+        if resolved.restrict_to_footage_ids is not None:
+            clauses.append(FootageItem.id.in_(list(resolved.restrict_to_footage_ids)))
+
+        # Chip filters (shot type, mood, topic tag, facet, review flag) live on
+        # the index rows, so they are applied through a sub-select.
+        chip_clauses = filter_layer.index_filter_clauses(resolved)
+        if len(chip_clauses) > 1:  # the first clause is the always-on is_active
+            subquery = (
+                select(IndexRow.footage_id)
+                .where(IndexRow.kind == "primary", *chip_clauses)
+                .scalar_subquery()
+            )
+            clauses.append(FootageItem.id.in_(subquery))
 
         stmt = (
             select(FootageItem)
-            .where(
-                FootageItem.status == FootageStatus.READY.value,
-                FootageItem.is_active.is_(True),
-            )
+            .where(*clauses)
             .order_by(FootageItem.created_at.desc())
             .limit(req.top_k)
         )
         rows = (await self.session.execute(stmt)).scalars().all()
-        excluded = set(prepared.resolved.exclude_footage_ids)
+        excluded = set(resolved.exclude_footage_ids)
         candidates = [
             Candidate(footage_id=row.id, footage=self._dto(row), score=1.0)
             for row in rows
@@ -808,8 +993,8 @@ class HybridFootageEngine:
             stages_run=stages_run,
             stages_skipped=prepared.stages_skipped,
             latency_ms=latency_ms,
-            llm_calls=[],
-            llm_cost_usd=0,
+            llm_calls=prepared.llm_calls,
+            llm_cost_usd=prepared.llm_cost_usd,
             index_epoch=index_epoch,
         )
         self.session.add(event)
@@ -908,6 +1093,78 @@ def _with_seed_excluded(existing: list[str], seed_id: str) -> list[str]:
     return excluded
 
 
+def _clean_query(query: SceneVisualQueryV2) -> SceneVisualQueryV2:
+    """Normalize list fields so the UI shows a canonical ``parsed_query``."""
+
+    update: dict[str, Any] = {}
+    for field_name in (
+        "keywords",
+        "subjects",
+        "actions",
+        "must_have",
+        "avoid",
+        "alt_visuals",
+    ):
+        original = list(getattr(query, field_name))
+        cleaned = normalize_list(original, lowercase=False) if original else original
+        if field_name == "keywords":
+            cleaned = normalize_keywords(original) if original else original
+        if cleaned != original:
+            update[field_name] = cleaned
+    return query.model_copy(update=update) if update else query
+
+
+def _dedupe_keep_first(items: list[str]) -> list[str]:
+    """Case-insensitive de-duplication that keeps the first spelling."""
+
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        cleaned = normalize_text(item)
+        if not cleaned:
+            continue
+        key = cleaned.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(cleaned)
+    return result
+
+
+def _render_query_text(query: SceneVisualQueryV2, variant: str) -> str:
+    """Render ``visual`` (and shared facets) for the embedding model (§4.9)."""
+
+    return render_embedding_text(
+        query.visual,
+        query.subjects,
+        query.actions,
+        query.setting,
+        variant=variant,
+    )
+
+
+def _merge_avoid_default(
+    query: SceneVisualQueryV2, profile: SearchProfileV1
+) -> SceneVisualQueryV2:
+    """Fold ``SearchProfileV1.avoid_default`` into ``avoid`` (TDD §8.2).
+
+    The query's own ``avoid`` wins the limited slots; profile defaults fill the
+    remainder up to :data:`AVOID_MAX` (5).  Keywords are normalized (lowercase,
+    ``#`` stripped, de-duplicated) so the UI shows a canonical ``parsed_query``.
+    """
+
+    merged: list[str] = list(query.avoid)
+    if profile.avoid_default:
+        # Query terms occupy the slots first; profile defaults fill the rest.
+        merged = _dedupe_keep_first(
+            [*list(query.avoid)[:AVOID_MAX], *profile.avoid_default]
+        )[:AVOID_MAX]
+    keywords = normalize_keywords(query.keywords)
+    if merged == list(query.avoid) and keywords == list(query.keywords):
+        return query
+    return query.model_copy(update={"avoid": merged, "keywords": keywords})
+
+
 def seed_query(seed: _Seed) -> SceneVisualQueryV2:
     """Build the query a more-like-this request runs with (TDD §9.1).
 
@@ -931,8 +1188,11 @@ def seed_query(seed: _Seed) -> SceneVisualQueryV2:
 
 
 __all__ = [
+    "AVOID_MAX",
     "CONTRACT_VERSION",
     "HybridFootageEngine",
     "HybridSearchDependencies",
+    "MULTI_QUERY_MAX_VARIANTS",
+    "MULTI_QUERY_WEIGHTS",
     "seed_query",
 ]
