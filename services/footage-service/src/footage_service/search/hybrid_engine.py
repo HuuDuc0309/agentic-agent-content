@@ -37,11 +37,11 @@ T2-FT-03 adds the probe-optimised batch path:
 * :meth:`HybridFootageEngine.search_batch` collects the embedding texts of every
   scene, makes exactly **one** ``embed_query`` call for the whole batch, then
   runs retrieval/fusion/boost per scene with ``asyncio.Semaphore(4)``.
-* :meth:`HybridFootageEngine.assign_scenes` is the passthrough hook the
-  Hungarian assignment step (T3-FT-02) will fill in.
+* :meth:`HybridFootageEngine.assign_scenes` is the Layer 10 Hungarian
+  assignment (T3-FT-02, :mod:`footage_service.search.assignment`).
 
-Deliberately out of scope (tracked elsewhere): rerank (T3-FT-01), assignment
-(T3-FT-02), calibrated coverage and ``missing_terms`` (T3-FT-03).
+Deliberately out of scope (tracked elsewhere): rerank (T3-FT-01),
+calibrated coverage and ``missing_terms`` (T3-FT-03).
 """
 
 from __future__ import annotations
@@ -99,6 +99,7 @@ from footage_service.providers.embedding import (
 )
 from footage_service.providers.llm import LLMProvider
 from footage_service.s3 import S3Storage
+from footage_service.search import assignment as assignment_layer
 from footage_service.search import boost as boost_layer
 from footage_service.search import filters as filter_layer
 from footage_service.search import retrieval as retrieval_layer
@@ -310,8 +311,8 @@ class HybridFootageEngine:
         per-scene retrieval/fusion/boost work runs concurrently with at most
         :data:`BATCH_CONCURRENCY` scenes in flight.
 
-        ``assign`` invokes :meth:`assign_scenes`, which is a passthrough hook
-        until T3-FT-02 adds the Hungarian assignment.
+        ``assign`` invokes :meth:`assign_scenes` (Layer 10 Hungarian
+        assignment, T3-FT-02); ``assign=False`` keeps per-scene ranking intact.
         """
 
         if isinstance(reqs, FootageBatchSearchRequest):
@@ -402,14 +403,16 @@ class HybridFootageEngine:
     async def assign_scenes(
         self, reqs: list[SearchRequest], results: list[SearchResult]
     ) -> list[SearchResult]:
-        """Hook for cross-scene choreography; Hungarian lands in T3-FT-02.
+        """Layer 10: cross-scene Hungarian assignment (TDD §8.10).
 
-        Keeping the results unchanged here preserves the per-scene ranking the
-        current UI expects while reserving the call site for assignment.
+        The solver runs over the union of every scene's top-5 clips so a clip
+        is only proposed as top-1 for multiple scenes when the library has no
+        better option; repeats get the ``reused_in_script`` flag and a score
+        penalty (see :mod:`footage_service.search.assignment`).
         """
 
         del reqs
-        return results
+        return assignment_layer.assign_results(results)
 
     def _embedding_texts(self, req: SearchRequest, prepared: _Prepared) -> list[str]:
         """Texts this scene would embed for its dense channels.
