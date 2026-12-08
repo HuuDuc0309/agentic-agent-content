@@ -11,6 +11,10 @@ FastAPI microservice managing the MVP 1 footage library: raw upload to MinIO, as
   - `GET /internal/footage/{footage_id}` (`200`) — Get footage item with presigned `proxy_url` & `thumbnail_url`.
   - `PATCH /internal/footage/{footage_id}` (`200`) — Update `FootageMetadataV0` / `is_active` and rebuild `search_tsv`.
   - `POST /internal/footage/search` (`200`) — Search v0 (`FootageBatchSearchRequest` -> `FootageBatchSearchResponse`, implementing `contracts.ports.FootageEnginePort`).
+  - `POST /internal/footage/search_batch` (`200`/`202`) — MVP 2 batch search (`SearchBatchV2Request` -> `SearchBatchV2Response`). One batched `embed_query` call for all scenes, up to 4 scenes concurrently. `async_prefetch=false` returns the results (`200`); `async_prefetch=true` requires `project_id` + `script_version`, schedules a background job and returns `202` with `accepted=true`.
+  - `GET /internal/footage/prefetch/{project_id}?script_version=N` (`200`) — `PrefetchStatusResponse` from `footage.prefetch_results` plus `current_index_epoch` (`footage.settings`); `results_index_epoch != current_index_epoch` signals stale results.
+  - `POST /internal/footage/feedback` (`200`) — Persist `SearchFeedback`; `404` when `request_id` is absent from `footage.search_events`.
+  - `POST /internal/footage/usage-increment` (`200`) — `UsageIncrementRequest`; bumps `footage.items.usage_count` for known ids.
   - `POST /internal/footage/presign` (`200`) — Presign batch of `s3://{bucket}/{key}` URIs (`FootagePresignRequest` -> `FootagePresignResponse`).
   - `PATCH /internal/footage/{footage_id}/ingest-result` (`200`) — Callback from `media-worker` (`FootageIngestResultEvent`) updating `status`, keys, dimensions, duration, and orientation.
 

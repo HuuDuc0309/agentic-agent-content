@@ -32,12 +32,21 @@ T2-FT-02 adds layers 0/1/3:
   one batch call and fuses the dense lists at weights ``1.0 / 0.6 / 0.6``.
 * ``mode='browse'`` lists filtered clips by ``created_at DESC`` without vectors.
 
+T2-FT-03 adds the probe-optimised batch path:
+
+* :meth:`HybridFootageEngine.search_batch` collects the embedding texts of every
+  scene, makes exactly **one** ``embed_query`` call for the whole batch, then
+  runs retrieval/fusion/boost per scene with ``asyncio.Semaphore(4)``.
+* :meth:`HybridFootageEngine.assign_scenes` is the passthrough hook the
+  Hungarian assignment step (T3-FT-02) will fill in.
+
 Deliberately out of scope (tracked elsewhere): rerank (T3-FT-01), assignment
 (T3-FT-02), calibrated coverage and ``missing_terms`` (T3-FT-03).
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from dataclasses import dataclass, field
@@ -118,6 +127,8 @@ AVOID_MAX = 5
 MULTI_QUERY_MAX_VARIANTS = 3
 # TDD §8.4: primary 1.0, each alt variant 0.6.
 MULTI_QUERY_WEIGHTS: tuple[float, ...] = (DENSE_WEIGHT, DENSE_ALT_WEIGHT, DENSE_ALT_WEIGHT)
+# TDD §8.12: ``search_batch`` runs at most four scenes concurrently.
+BATCH_CONCURRENCY = 4
 
 
 @dataclass
@@ -186,7 +197,6 @@ class HybridFootageEngine:
         search_profile: SearchProfileV1 | None = None,
     ) -> SearchResult:
         started = time.perf_counter()
-        request_id = f"sr_{uuid4().hex[:16]}"
         stages_run: list[str] = ["validate", "filter"]
 
         seed: _Seed | None = None
@@ -214,6 +224,22 @@ class HybridFootageEngine:
             # depend on the v0.2 index (TDD §9.1).
             await self._ensure_index_ready(req, prepared)
 
+        return await self._execute(req, prepared, stages_run, started=started)
+
+    async def _execute(
+        self,
+        req: SearchRequest,
+        prepared: _Prepared,
+        stages_run: list[str],
+        *,
+        started: float,
+        precomputed_vectors: list[list[float]] | None = None,
+        dense_failure_reason: str | None = None,
+    ) -> SearchResult:
+        """Run one already-prepared scene (shared by ``search`` and the batch)."""
+
+        request_id = f"sr_{uuid4().hex[:16]}"
+
         if prepared.stages_skipped.get("hybrid"):
             result = await self._search_v0_fallback(req, request_id, prepared)
             stages_run.extend(result.stages_run)
@@ -235,7 +261,12 @@ class HybridFootageEngine:
             stages_run.append("browse")
         else:
             stages_run.append("retrieval")
-            fused = await self._retrieve(req, prepared)
+            fused = await self._retrieve(
+                req,
+                prepared,
+                precomputed_vectors=precomputed_vectors,
+                dense_failure_reason=dense_failure_reason,
+            )
             stages_run.append("fusion")
             candidates = await self._rank(req, prepared, fused)
             stages_run.append("boost")
@@ -272,16 +303,141 @@ class HybridFootageEngine:
         *,
         assign: bool = True,
     ) -> list[SearchResult] | FootageBatchSearchResponse:
-        """v0.2 batch search; also accepts the v0.1 batch request for compat.
+        """Batch search optimised for ``probe`` (TDD §8.12).
 
-        ``assign`` (Tier 10) lands with T3-FT-02 and is accepted but ignored.
-        Scenes run sequentially in T1-FT-04.
+        Every scene's embedding texts are collected first and sent to
+        :meth:`EmbeddingProvider.embed_query` in exactly **one** call, then the
+        per-scene retrieval/fusion/boost work runs concurrently with at most
+        :data:`BATCH_CONCURRENCY` scenes in flight.
+
+        ``assign`` invokes :meth:`assign_scenes`, which is a passthrough hook
+        until T3-FT-02 adds the Hungarian assignment.
         """
 
         if isinstance(reqs, FootageBatchSearchRequest):
             return await self.search_batch_v0(reqs)
-        del assign
-        return [await self.search(req) for req in reqs]
+
+        requests = list(reqs)
+        if not requests:
+            return []
+
+        started = time.perf_counter()
+
+        # Layers 0/1 + index consistency for every scene first, so an invalid
+        # scene fails the whole batch before any embedding budget is spent.
+        prepared_batch: list[tuple[SearchRequest, _Prepared, list[str]]] = []
+        for req in requests:
+            stages_run: list[str] = ["validate", "filter"]
+            seed: _Seed | None = None
+            if req.mode == "more_like_this":
+                # Mirror ``search``: load the seed and exclude it as a candidate.
+                seed = await self._load_seed(req.seed_footage_id)
+                req = req.model_copy(
+                    update={
+                        "filters": req.filters.model_copy(
+                            update={
+                                "exclude_footage_ids": _with_seed_excluded(
+                                    req.filters.exclude_footage_ids, seed.footage_id
+                                )
+                            }
+                        )
+                    }
+                )
+                stages_run.append("seed")
+            prepared = await self._prepare(req, None, stages_run, seed=seed)
+            if req.mode != "browse":
+                await self._ensure_index_ready(req, prepared)
+            prepared_batch.append((req, prepared, stages_run))
+
+        # One batch embedding call for all scenes.
+        all_texts: list[str] = []
+        per_scene_texts: list[list[str]] = []
+        for req, prepared, _ in prepared_batch:
+            texts = self._embedding_texts(req, prepared)
+            per_scene_texts.append(texts)
+            all_texts.extend(texts)
+        all_vectors, dense_failure_reason = await self._embed_batch(all_texts)
+
+        # Slice the flat vector list back per scene in the same order.
+        per_scene_vectors: list[list[list[float]]] = []
+        cursor = 0
+        for texts in per_scene_texts:
+            count = len(texts)
+            per_scene_vectors.append(all_vectors[cursor : cursor + count])
+            cursor += count
+
+        semaphore = asyncio.Semaphore(BATCH_CONCURRENCY)
+
+        async def _run_scene(
+            req: SearchRequest,
+            prepared: _Prepared,
+            stages_run: list[str],
+            vectors: list[list[float]],
+        ) -> SearchResult:
+            async with semaphore:
+                return await self._execute(
+                    req,
+                    prepared,
+                    stages_run,
+                    started=started,
+                    precomputed_vectors=vectors if vectors else None,
+                    dense_failure_reason=dense_failure_reason,
+                )
+
+        results = list(
+            await asyncio.gather(
+                *(
+                    _run_scene(req, prepared, stages_run, vectors)
+                    for (req, prepared, stages_run), vectors in zip(
+                        prepared_batch, per_scene_vectors, strict=True
+                    )
+                )
+            )
+        )
+
+        if assign:
+            results = await self.assign_scenes(requests, results)
+        return results
+
+    async def assign_scenes(
+        self, reqs: list[SearchRequest], results: list[SearchResult]
+    ) -> list[SearchResult]:
+        """Hook for cross-scene choreography; Hungarian lands in T3-FT-02.
+
+        Keeping the results unchanged here preserves the per-scene ranking the
+        current UI expects while reserving the call site for assignment.
+        """
+
+        del reqs
+        return results
+
+    def _embedding_texts(self, req: SearchRequest, prepared: _Prepared) -> list[str]:
+        """Texts this scene would embed for its dense channels.
+
+        Mirrors the selection in :meth:`_retrieve` so the batch can pre-embed
+        exactly the same strings; ``smart=False`` and more-like-this need no
+        provider call.
+        """
+
+        if not req.smart or prepared.seed is not None:
+            return []
+        target = self._text_target(prepared)
+        texts = target.embedding_texts or [
+            target.embedding_text or prepared.free_text or ""
+        ]
+        return [text for text in texts if text]
+
+    async def _embed_batch(
+        self, texts: list[str]
+    ) -> tuple[list[list[float]], str | None]:
+        """Single ``embed_query`` call for the whole batch, degrading to sparse."""
+
+        if not texts:
+            return [], None
+        try:
+            return list(await self.embedding.embed_query(texts)), None
+        except EmbeddingUnavailableError as exc:
+            return [], f"EmbeddingProvider unavailable: {exc}"
 
     async def search_batch_v0(
         self, request: FootageBatchSearchRequest
@@ -685,7 +841,14 @@ class HybridFootageEngine:
             weights=weights,
         )
 
-    async def _retrieve(self, req: SearchRequest, prepared: _Prepared) -> list[Any]:
+    async def _retrieve(
+        self,
+        req: SearchRequest,
+        prepared: _Prepared,
+        *,
+        precomputed_vectors: list[list[float]] | None = None,
+        dense_failure_reason: str | None = None,
+    ) -> list[Any]:
         target = self._text_target(prepared)
         weighted_lists: list[WeightedList] = []
         seed = prepared.seed
@@ -711,17 +874,24 @@ class HybridFootageEngine:
                 dense_skip_reason = "seed has no stored embedding"
         else:
             # Layer 3/4: one batch ``embed_query`` call for the primary vector
-            # plus any alt visuals, then dense top-N per vector.
+            # plus any alt visuals, then dense top-N per vector.  ``search_batch``
+            # pre-embeds the whole batch and passes the vectors in here.
             texts = target.embedding_texts or [target.embedding_text or prepared.free_text or ""]
             texts = [text for text in texts if text]
             if not texts:
                 dense_skip_reason = "no embedding text for query"
             else:
-                try:
-                    vectors = await self.embedding.embed_query(texts)
-                except EmbeddingUnavailableError as exc:
+                if precomputed_vectors is not None:
+                    vectors = list(precomputed_vectors)
+                elif dense_failure_reason is not None:
                     vectors = []
-                    dense_skip_reason = f"EmbeddingProvider unavailable: {exc}"
+                    dense_skip_reason = dense_failure_reason
+                else:
+                    try:
+                        vectors = await self.embedding.embed_query(texts)
+                    except EmbeddingUnavailableError as exc:
+                        vectors = []
+                        dense_skip_reason = f"EmbeddingProvider unavailable: {exc}"
                 if len(vectors) > len(texts):
                     vectors = vectors[: len(texts)]
                 for index, vector in enumerate(vectors):

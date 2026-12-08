@@ -16,10 +16,15 @@ from contracts.api import (
     FootagePresignResponse,
     FootageVocabulary,
     IndexStatusDTO,
+    PrefetchStatusResponse,
     ReindexRunDTO,
     ReindexScope,
+    SearchBatchV2Request,
+    SearchBatchV2Response,
+    SearchFeedback,
     SearchRequest,
     SearchResult,
+    UsageIncrementRequest,
 )
 from contracts.enums import ErrorCode, FootageStatus, IndexStatus, Orientation, SelectionSource
 from contracts.errors import ErrorDetail
@@ -31,7 +36,18 @@ from contracts.footage_utils import (
     upgrade_metadata_v0_to_descriptor_v2,
 )
 from contracts.models import FootageDescriptorV2, FootageMetadataV0
-from fastapi import APIRouter, Body, Depends, File, Form, Query, Request, UploadFile, status
+from fastapi import (
+    APIRouter,
+    Body,
+    Depends,
+    File,
+    Form,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+    status,
+)
 from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -41,9 +57,17 @@ from footage_service.canonicalize import CANONICAL_PROMPT_VERSION, Canonicalizer
 from footage_service.config import Settings, get_settings
 from footage_service.db import get_db
 from footage_service.errors import AppError
+from footage_service.feedback import increment_usage, record_feedback
 from footage_service.indexing import IndexingDependencies, IndexingService
 from footage_service.models import FootageItem, build_search_text, footage_row_to_dto
 from footage_service.mq import RabbitMQPublisher, get_mq
+from footage_service.prefetch import (
+    build_prefetch_job,
+    get_batch_engine,
+    get_prefetch_status,
+    run_search_batch,
+    schedule_prefetch,
+)
 from footage_service.providers.embedding import HttpEmbeddingProvider
 from footage_service.providers.llm import AnthropicLLMProvider
 from footage_service.s3 import S3Storage, extract_file_extension, get_s3
@@ -404,6 +428,73 @@ def _search_validation_error(exc: ValidationError) -> AppError:
             for err in exc.errors()
         ],
     )
+
+
+@router.post("/search_batch", response_model=SearchBatchV2Response)
+async def search_batch(
+    payload: SearchBatchV2Request,
+    request: Request,
+    engine: Annotated[Any, Depends(get_batch_engine)],
+    session: Annotated[AsyncSession, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    response: Response,
+) -> SearchBatchV2Response:
+    """Batch search for ``probe`` (sync, ``200``) or prefetch (async, ``202``).
+
+    See TDD §8.12/§10.6 and ``MVP-2-CONTRACT.md`` §2.3.  An async request only
+    needs ``project_id``/``script_version``; it schedules a detached task that
+    writes ``footage.prefetch_results`` and immediately answers ``202``.
+    """
+
+    if not payload.async_prefetch:
+        return await run_search_batch(payload, engine)
+
+    job = build_prefetch_job(payload)
+    session_factory = getattr(request.app.state, "session_factory", None)
+    schedule_prefetch(
+        job,
+        settings=settings,
+        session_factory=session_factory,
+        fallback_session=None if session_factory is not None else session,
+        app=request.app,
+    )
+    response.status_code = status.HTTP_202_ACCEPTED
+    return SearchBatchV2Response(accepted=True, results=[])
+
+
+@router.get("/prefetch/{project_id}", response_model=PrefetchStatusResponse)
+async def prefetch_status(
+    project_id: str,
+    session: Annotated[AsyncSession, Depends(get_db)],
+    script_version: Annotated[int, Query(ge=0)] = 0,
+) -> PrefetchStatusResponse:
+    """Prefetch progress and results for one project/script version (TDD §10.6)."""
+
+    return await get_prefetch_status(
+        session, project_id=project_id, script_version=script_version
+    )
+
+
+@router.post("/feedback")
+async def submit_feedback(
+    payload: SearchFeedback,
+    session: Annotated[AsyncSession, Depends(get_db)],
+) -> dict[str, Any]:
+    """Persist user feedback; ``404`` when the referenced search event is unknown."""
+
+    feedback_id = await record_feedback(session, payload)
+    return {"id": feedback_id, "request_id": payload.request_id}
+
+
+@router.post("/usage-increment")
+async def usage_increment(
+    payload: UsageIncrementRequest,
+    session: Annotated[AsyncSession, Depends(get_db)],
+) -> dict[str, Any]:
+    """Increment ``usage_count`` for the approved project's clips (TDD §9.3)."""
+
+    updated = await increment_usage(session, payload)
+    return {"updated": updated}
 
 
 @router.post("/presign", response_model=FootagePresignResponse)
