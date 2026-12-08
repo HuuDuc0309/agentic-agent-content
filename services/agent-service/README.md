@@ -55,13 +55,15 @@ AGENT_WORKSPACE_DIR=./data/agent_content_workspace pytest ...
 
 ## In-Process MCP Tools (`content_tools`)
 
-Registered in `src/agent_service/mcp_tools.py` and calling `core-api` `/internal/projects/{project_id}/script*` with `X-Internal-Service-Token`:
+Registered in `src/agent_service/mcp_tools.py` and calling `core-api` `/internal/projects/{project_id}/script*` (plus `/internal/footage/*` for the footage tools) with `X-Internal-Service-Token`:
 - `get_script`
 - `set_outline`
-- `upsert_scene`
+- `upsert_scene` — accepts both `FootageQueryV0` (v0.1) and `SceneVisualQueryV2` (v0.2); a `422` from `core-api` is forwarded with its field-level `details` so the Agent can self-correct.
 - `delete_scene`
 - `reorder_scenes`
 - `validate_script`
+- `footage_vocabulary` (`readOnlyHint`) — `GET /internal/footage/vocabulary`, cached in memory by `vocab_version` (revalidated at most every 60 s; `refresh=true` forces a re-read).
+- `probe_footage` (`readOnlyHint`) — `POST /internal/footage/search_batch` with `profile="probe"`, `assign=true`; returns one `ProbeSceneResult` per scene (`coverage`, `top_score`, up to 2 `top_titles`, Vietnamese `why_weak`, `missing_terms`, `query_errors`).
 
 ## Database & Migrations
 
@@ -83,6 +85,7 @@ alembic upgrade head
 | `DATABASE_URL` | `postgresql+asyncpg://postgres:postgres@postgres:5432/ai_content` | Async PostgreSQL connection string |
 | `CORE_API_URL` | `http://core-api:8000` | Base URL for `core-api` internal endpoints |
 | `CORE_API_TIMEOUT_S` | `10.0` | Timeout (seconds) for internal `core-api` calls |
+| `PROBE_TIMEOUT_S` | `5.0` | Shorter timeout (seconds) for `probe_footage` so a slow footage search never hangs the chat turn |
 | `ANTHROPIC_API_KEY` | `""` | API key for the Anthropic-compatible endpoint passed to Claude Code CLI |
 | `ANTHROPIC_BASE_URL` | `http://160.187.229.104:20128/v1` | Anthropic-compatible gateway base URL (9router); set to empty to use the official API |
 | `CLAUDE_MODEL` | `VIP` | Model ID requested from the gateway |

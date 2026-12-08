@@ -202,6 +202,7 @@ class AgentRunner:
             tracker=tracker,
             workspace_dir=workspace_dir,
             timeout_s=self._settings.core_api_timeout_s,
+            probe_timeout_s=self._settings.probe_timeout_s,
             client_factory=self._core_api_client_factory,
         )
         allowed_tools = [

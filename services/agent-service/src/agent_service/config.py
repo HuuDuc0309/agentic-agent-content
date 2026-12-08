@@ -21,6 +21,9 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+asyncpg://postgres:postgres@postgres:5432/ai_content"
     core_api_url: str = "http://core-api:8000"
     core_api_timeout_s: float = 10.0
+    # Short timeout for ``probe_footage`` so a slow footage search never hangs
+    # the chat turn (TDD MVP-2 §10.2).
+    probe_timeout_s: float = 5.0
 
     anthropic_api_key: str = ""
     anthropic_base_url: str = "http://160.187.229.104:20128/v1"
