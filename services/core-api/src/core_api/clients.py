@@ -15,10 +15,15 @@ from contracts.api import (
     FootagePresignRequest,
     FootagePresignResponse,
     FootageVocabulary,
+    PrefetchStatusResponse,
     ReindexRunDTO,
     ReindexScope,
     SearchBatchV2Request,
     SearchBatchV2Response,
+    SearchFeedback,
+    SearchRequest,
+    SearchResult,
+    UsageIncrementRequest,
 )
 from contracts.enums import (
     ErrorCode,
@@ -317,6 +322,44 @@ class FootageServiceClient:
             timeout=httpx.Timeout(timeout_s) if timeout_s is not None else None,
         )
         return FootageVocabulary.model_validate(resp.json())
+
+    async def search_v2(
+        self, request: SearchRequest, *, timeout_s: float | None = None
+    ) -> SearchResult:
+        """Single v0.2 ``SearchRequest`` (manual/verify) proxy."""
+        resp = await self._request(
+            "POST",
+            "/internal/footage/search",
+            json_body=request.model_dump(mode="json"),
+            timeout=httpx.Timeout(timeout_s) if timeout_s is not None else None,
+        )
+        return SearchResult.model_validate(resp.json())
+
+    async def submit_feedback(self, feedback: SearchFeedback) -> dict[str, Any]:
+        resp = await self._request(
+            "POST",
+            "/internal/footage/feedback",
+            json_body=feedback.model_dump(mode="json"),
+        )
+        return resp.json()
+
+    async def usage_increment(self, request: UsageIncrementRequest) -> dict[str, Any]:
+        resp = await self._request(
+            "POST",
+            "/internal/footage/usage-increment",
+            json_body=request.model_dump(mode="json"),
+        )
+        return resp.json()
+
+    async def get_prefetch_status(
+        self, project_id: str, script_version: int
+    ) -> PrefetchStatusResponse:
+        resp = await self._request(
+            "GET",
+            f"/internal/footage/prefetch/{project_id}",
+            params={"script_version": script_version},
+        )
+        return PrefetchStatusResponse.model_validate(resp.json())
 
     async def presign(self, request: FootagePresignRequest) -> FootagePresignResponse:
         resp = await self._request(

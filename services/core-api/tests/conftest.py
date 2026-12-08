@@ -15,11 +15,16 @@ from contracts.api import (
     FootageMetadataPatchRequest,
     FootagePresignRequest,
     FootagePresignResponse,
+    PrefetchStatusResponse,
     ReindexRunDTO,
     ReindexScope,
     SceneSearchResult,
     SearchBatchV2Request,
     SearchBatchV2Response,
+    SearchFeedback,
+    SearchRequest,
+    SearchResult,
+    UsageIncrementRequest,
 )
 from contracts.enums import ErrorCode, FootageStatus, Orientation, SelectionSource
 from contracts.models import (
@@ -80,6 +85,7 @@ class FakeAgentClient:
 
 class FakeFootageClient:
     def __init__(self) -> None:
+        self.proxy_timeout_s = 5.0
         now = datetime.now(UTC)
         self.items: dict[str, FootageItemDTO] = {
             "ft_ready_1": FootageItemDTO(
@@ -123,7 +129,16 @@ class FakeFootageClient:
         self.presign_calls: list[FootagePresignRequest] = []
         self.search_calls: list[FootageBatchSearchRequest] = []
         self.search_batch_v2_calls: list[SearchBatchV2Request] = []
+        self.search_v2_calls: list[SearchRequest] = []
+        self.feedback_calls: list[SearchFeedback] = []
+        self.usage_increment_calls: list[UsageIncrementRequest] = []
+        self.prefetch_status_calls: list[tuple[str, int]] = []
         self.fail_search_batch_v2 = False
+        self.fail_search_v2 = False
+        self.fail_feedback = False
+        self.fail_usage_increment = False
+        self.next_search_result: SearchResult | None = None
+        self.next_prefetch_status: PrefetchStatusResponse | None = None
         self.last_upload: dict[str, Any] | None = None
         self.last_list_params: dict[str, Any] | None = None
         self.last_descriptor_put: tuple[str, FootageDescriptorV2] | None = None
@@ -285,6 +300,59 @@ class FakeFootageClient:
             )
         self.search_batch_v2_calls.append(request)
         return SearchBatchV2Response(results=[], accepted=request.async_prefetch)
+
+    async def search_v2(
+        self, request: SearchRequest, *, timeout_s: float | None = None
+    ) -> SearchResult:
+        if self.fail_search_v2:
+            raise AppError(
+                code=ErrorCode.UPSTREAM_UNAVAILABLE,
+                status_code=503,
+                message="footage-service search unavailable.",
+            )
+        self.search_v2_calls.append(request)
+        if self.next_search_result is not None:
+            return self.next_search_result
+        return SearchResult(
+            request_id="req_mock_1",
+            coverage="good",
+            latency_ms=7,
+        )
+
+    async def submit_feedback(self, feedback: SearchFeedback) -> dict[str, Any]:
+        if self.fail_feedback:
+            raise AppError(
+                code=ErrorCode.UPSTREAM_UNAVAILABLE,
+                status_code=503,
+                message="footage-service feedback unavailable.",
+            )
+        self.feedback_calls.append(feedback)
+        return {"id": f"fb_{len(self.feedback_calls)}", "request_id": feedback.request_id}
+
+    async def usage_increment(self, request: UsageIncrementRequest) -> dict[str, Any]:
+        if self.fail_usage_increment:
+            raise AppError(
+                code=ErrorCode.UPSTREAM_UNAVAILABLE,
+                status_code=503,
+                message="footage-service usage-increment unavailable.",
+            )
+        self.usage_increment_calls.append(request)
+        return {"updated": len(request.footage_ids)}
+
+    async def get_prefetch_status(
+        self, project_id: str, script_version: int
+    ) -> PrefetchStatusResponse:
+        self.prefetch_status_calls.append((project_id, script_version))
+        if self.next_prefetch_status is not None:
+            return self.next_prefetch_status
+        return PrefetchStatusResponse(
+            project_id=project_id,
+            script_version=script_version,
+            ready=False,
+            total_scenes=0,
+            completed_scenes=0,
+            current_index_epoch=1,
+        )
 
     async def presign(self, request: FootagePresignRequest) -> FootagePresignResponse:
         self.presign_calls.append(request)

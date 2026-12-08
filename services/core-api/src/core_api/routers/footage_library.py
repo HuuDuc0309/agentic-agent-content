@@ -1,5 +1,5 @@
 import json
-from typing import Annotated
+from typing import Annotated, Any
 
 from contracts.api import (
     CanonicalizeRequest,
@@ -9,10 +9,14 @@ from contracts.api import (
     FootageListResponse,
     FootageMetadataPatchRequest,
     FootageSearchItem,
+    FootageVocabulary,
     ReindexRunDTO,
     ReindexScope,
     SceneSearchResult,
     SceneSingleSearchRequest,
+    SearchFeedback,
+    SearchRequest,
+    SearchResult,
 )
 from contracts.enums import (
     ErrorCode,
@@ -25,7 +29,7 @@ from contracts.enums import (
 from contracts.errors import ErrorDetail
 from contracts.footage_utils import upgrade_metadata_v0_to_descriptor_v2
 from contracts.models import FootageDescriptorV2, FootageMetadataV0
-from fastapi import APIRouter, Depends, File, Form, Query, UploadFile, status
+from fastapi import APIRouter, Body, Depends, File, Form, Query, UploadFile, status
 from pydantic import TypeAdapter, ValidationError
 
 from core_api.clients import FootageServiceClient, get_footage_client
@@ -35,6 +39,29 @@ router = APIRouter(prefix="/api/footage", tags=["footage-library"])
 
 # Accepts either schema; the discriminator is the explicit `schema_version` field.
 _FOOTAGE_PAYLOAD = TypeAdapter(FootageDescriptorV2 | FootageMetadataV0)
+
+
+def _is_v2_search_payload(payload: dict[str, Any]) -> bool:
+    """Discriminate v0.2 ``SearchRequest`` from legacy v0.1 ``SceneSingleSearchRequest``."""
+    if payload.get("schema_version") == "0.2":
+        return True
+    return "mode" in payload or "context" in payload or "filters" in payload
+
+
+def _search_validation_error(exc: ValidationError) -> AppError:
+    details = [
+        ErrorDetail(
+            field=".".join(str(part) for part in err.get("loc", ("search",))),
+            reason=str(err.get("msg", "validation_error")),
+        )
+        for err in exc.errors()
+    ]
+    return AppError(
+        code=ErrorCode.VALIDATION_ERROR,
+        status_code=422,
+        message="Invalid search request.",
+        details=details,
+    )
 
 
 def _parse_footage_payload(raw: str) -> FootageDescriptorV2 | FootageMetadataV0:
@@ -137,18 +164,35 @@ async def upload_library_footage(
     )
 
 
-@router.post("/search", response_model=SceneSearchResult)
+@router.post("/search", response_model=None)
 async def search_library_footage(
-    req: SceneSingleSearchRequest,
+    payload: Annotated[dict[str, Any], Body()],
     footage_client: Annotated[FootageServiceClient, Depends(get_footage_client)],
-) -> SceneSearchResult:
+) -> SearchResult | SceneSearchResult:
+    """Manual search: v0.2 ``SearchRequest`` or legacy v0.1 ``SceneSingleSearchRequest``.
+
+    The v0.2 payload is forwarded verbatim to ``footage-service /internal/footage/search``.
+    Legacy payloads keep the MVP 1 ``SceneSearchResult`` proxy shape.
+    """
+
+    if _is_v2_search_payload(payload):
+        try:
+            request = SearchRequest.model_validate(payload)
+        except ValidationError as exc:
+            raise _search_validation_error(exc) from exc
+        return await footage_client.search_v2(request, timeout_s=footage_client.proxy_timeout_s)
+
+    try:
+        legacy = SceneSingleSearchRequest.model_validate(payload)
+    except ValidationError as exc:
+        raise _search_validation_error(exc) from exc
     batch_resp = await footage_client.search_batch(
         FootageBatchSearchRequest(
             queries=[
                 FootageSearchItem(
                     scene_id="library-search",
-                    query=req.query,
-                    top_k=req.top_k,
+                    query=legacy.query,
+                    top_k=legacy.top_k,
                 )
             ]
         )
@@ -156,6 +200,25 @@ async def search_library_footage(
     if batch_resp.results:
         return batch_resp.results[0]
     return SceneSearchResult(scene_id="library-search", coverage="missing", candidates=[])
+
+
+@router.get("/vocabulary", response_model=FootageVocabulary)
+async def get_library_vocabulary(
+    footage_client: Annotated[FootageServiceClient, Depends(get_footage_client)],
+    limit_per_group: Annotated[int, Query(ge=1, le=100)] = 30,
+) -> FootageVocabulary:
+    return await footage_client.get_vocabulary(
+        limit_per_group, timeout_s=footage_client.proxy_timeout_s
+    )
+
+
+@router.post("/feedback")
+async def submit_library_feedback(
+    feedback: SearchFeedback,
+    footage_client: Annotated[FootageServiceClient, Depends(get_footage_client)],
+) -> dict[str, Any]:
+    body = await footage_client.submit_feedback(feedback)
+    return {"ok": True, "id": body.get("id"), "request_id": feedback.request_id}
 
 
 @router.post("/reindex", response_model=ReindexRunDTO, status_code=status.HTTP_202_ACCEPTED)

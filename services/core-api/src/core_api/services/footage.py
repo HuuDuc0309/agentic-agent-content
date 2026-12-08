@@ -1,3 +1,6 @@
+import logging
+from typing import Any
+
 from contracts.api import (
     AiGenMockRequest,
     FootageBatchSearchOptions,
@@ -6,10 +9,18 @@ from contracts.api import (
     FootagePresignRequest,
     FootageSearchItem,
     ManifestDTO,
+    PrefetchStatusResponse,
     SceneFootageDTO,
     SceneSearchResult,
     SceneSelectionRequest,
     SceneSingleSearchRequest,
+    SearchBatchV2Request,
+    SearchBatchV2Response,
+    SearchContext,
+    SearchFeedback,
+    SearchRequest,
+    SearchResult,
+    UsageIncrementRequest,
 )
 from contracts.enums import (
     ErrorCode,
@@ -19,11 +30,14 @@ from contracts.enums import (
     can_transition_project,
 )
 from contracts.errors import ErrorDetail
+from contracts.footage_utils import parse_search_profile, upgrade_query_v0_to_v2
 from contracts.models import (
+    FootageQueryV0,
     ManifestScene,
     ManifestSceneFootage,
     ProductionManifest,
     ProjectParams,
+    SceneVisualQueryV2,
     ScriptDocument,
 )
 from sqlalchemy import select
@@ -34,6 +48,12 @@ from core_api.config import Settings
 from core_api.errors import AppError
 from core_api.models import ManifestModel, ProjectModel, SceneFootageModel, new_id, utcnow
 from core_api.services.projects import get_current_script_model, get_project_model
+from core_api.services.scripts import build_prefetch_request
+from core_api.services.topics import get_topic_at_version
+
+logger = logging.getLogger(__name__)
+
+_MANUAL_SELECTION_VIA = frozenset({"free_text", "more_like_this"})
 
 
 def _to_scene_footage_dto(row: SceneFootageModel) -> SceneFootageDTO:
@@ -48,6 +68,10 @@ def _to_scene_footage_dto(row: SceneFootageModel) -> SceneFootageDTO:
         in_s=row.in_s,
         out_s=row.out_s,
         edits=row.edits or [],
+        selected_rank=row.selected_rank,
+        selection_via=row.selection_via,  # type: ignore[arg-type]
+        search_request_id=row.search_request_id,
+        search_snapshot=row.search_snapshot,
         updated_at=row.updated_at,
     )
 
@@ -85,6 +109,10 @@ async def _upsert_scene_footage(
     in_s: float,
     out_s: float,
     edits: list[dict],
+    selected_rank: int | None = None,
+    selection_via: str | None = None,
+    search_request_id: str | None = None,
+    search_snapshot: dict | None = None,
 ) -> SceneFootageModel:
     stmt = select(SceneFootageModel).where(
         SceneFootageModel.project_id == project_id,
@@ -100,6 +128,10 @@ async def _upsert_scene_footage(
         existing.in_s = in_s
         existing.out_s = out_s
         existing.edits = edits
+        existing.selected_rank = selected_rank
+        existing.selection_via = selection_via
+        existing.search_request_id = search_request_id
+        existing.search_snapshot = search_snapshot
         existing.updated_at = now
         row = existing
     else:
@@ -114,6 +146,10 @@ async def _upsert_scene_footage(
             in_s=in_s,
             out_s=out_s,
             edits=edits,
+            selected_rank=selected_rank,
+            selection_via=selection_via,
+            search_request_id=search_request_id,
+            search_snapshot=search_snapshot,
             updated_at=now,
         )
         session.add(row)
@@ -162,6 +198,203 @@ async def search_batch_footage(
         return FootageBatchSearchResponse(results=[])
 
     return await footage_client.search_batch(FootageBatchSearchRequest(queries=queries))
+
+
+def _scene_query_v2(scene: Any) -> SceneVisualQueryV2 | None:
+    query = scene.footage_query
+    if isinstance(query, SceneVisualQueryV2):
+        return query
+    if isinstance(query, FootageQueryV0):
+        return upgrade_query_v0_to_v2(query)
+    return None
+
+
+async def search_scene_verify(
+    session: AsyncSession,
+    project_id: str,
+    scene_id: str,
+    req: SearchRequest,
+    footage_client: FootageServiceClient,
+) -> SearchResult:
+    """``profile="verify"`` search for one scene, enriched with DB context + topic profile."""
+    project = await get_project_model(session, project_id)
+    script_row = await get_current_script_model(session, project)
+    script_doc = ScriptDocument.model_validate(script_row.data)
+    scene = next((s for s in script_doc.scenes if s.scene_id == scene_id), None)
+    if scene is None:
+        raise AppError(
+            code=ErrorCode.NOT_FOUND,
+            status_code=404,
+            message=f"Scene '{scene_id}' not found in current script.",
+        )
+
+    topic_dto = await get_topic_at_version(session, project.topic_id, project.topic_version)
+    profile = parse_search_profile(topic_dto.config)
+    params = ProjectParams.model_validate(project.params)
+
+    context = req.context.model_copy(
+        update={
+            "project_id": project.id,
+            "scene_id": scene_id,
+            "topic_id": project.topic_id,
+            "narration": scene.narration,
+            "est_duration_s": scene.est_duration_s,
+            "aspect_ratio": params.aspect_ratio,
+        }
+    )
+    filters = req.filters.model_copy(deep=True)
+    if not filters.topic_tags and profile.boost_topic_tags:
+        filters.topic_tags = list(profile.boost_topic_tags)
+    if not filters.shot_types and profile.default_shot_types:
+        filters.shot_types = list(profile.default_shot_types)
+    if req.mode == "structured" and req.query is None:
+        req = req.model_copy(update={"query": _scene_query_v2(scene)})
+
+    enriched = req.model_copy(
+        update={
+            "profile": "verify",
+            "context": context,
+            "filters": filters,
+            "schema_version": "0.2",
+        }
+    )
+    return await footage_client.search_v2(enriched, timeout_s=footage_client.proxy_timeout_s)
+
+
+async def prefetch_project_footage(
+    session: AsyncSession,
+    project_id: str,
+    profile: str,
+    footage_client: FootageServiceClient,
+) -> SearchBatchV2Response:
+    """Build a batch for ``profile`` (``probe`` sync / ``verify`` async) and proxy it."""
+    if profile not in ("probe", "verify"):
+        raise AppError(
+            code=ErrorCode.VALIDATION_ERROR,
+            status_code=422,
+            message="profile must be 'probe' or 'verify'.",
+            details=[ErrorDetail(field="profile", reason="INVALID_PROFILE")],
+        )
+
+    project = await get_project_model(session, project_id)
+    transitioned = False
+    if profile == "verify":
+        transitioned = _ensure_footage_review_phase(project)
+    script_row = await get_current_script_model(session, project)
+    script_doc = ScriptDocument.model_validate(script_row.data)
+
+    if profile == "verify":
+        if transitioned:
+            await session.commit()
+            await session.refresh(project)
+        topic_dto = await get_topic_at_version(
+            session, project.topic_id, project.topic_version
+        )
+        request = build_prefetch_request(project, script_doc, topic_dto.config)
+        if not request.requests:
+            return SearchBatchV2Response(results=[], accepted=True)
+        request.async_prefetch = True
+        return await footage_client.search_batch_v2(request)
+
+    # probe: synchronous coverage check for the Script Editor.
+    topic_dto = await get_topic_at_version(session, project.topic_id, project.topic_version)
+    profile_v1 = parse_search_profile(topic_dto.config)
+    common_filters: dict[str, Any] = {}
+    if profile_v1.boost_topic_tags:
+        common_filters["topic_tags"] = list(profile_v1.boost_topic_tags)
+    if profile_v1.default_shot_types:
+        common_filters["shot_types"] = list(profile_v1.default_shot_types)
+
+    requests: list[SearchRequest] = []
+    for scene in sorted(script_doc.scenes, key=lambda s: s.order):
+        query = _scene_query_v2(scene)
+        if query is None:
+            continue
+        filters = dict(common_filters)
+        if query.orientation is not None:
+            filters["orientation"] = query.orientation
+        requests.append(
+            SearchRequest(
+                mode="structured",
+                query=query,
+                context=SearchContext(
+                    project_id=project.id,
+                    scene_id=scene.scene_id,
+                    topic_id=project.topic_id,
+                    narration=scene.narration,
+                    est_duration_s=scene.est_duration_s,
+                ),
+                filters=filters,
+                profile="probe",
+            )
+        )
+    if not requests:
+        return SearchBatchV2Response(results=[], accepted=False)
+    return await footage_client.search_batch_v2(
+        SearchBatchV2Request(
+            requests=requests,
+            assign=False,
+            async_prefetch=False,
+            project_id=project.id,
+            script_version=project.current_script_version,
+        )
+    )
+
+
+async def get_project_candidates(
+    session: AsyncSession,
+    project_id: str,
+    footage_client: FootageServiceClient,
+) -> PrefetchStatusResponse:
+    project = await get_project_model(session, project_id)
+    return await footage_client.get_prefetch_status(
+        project.id, project.current_script_version
+    )
+
+
+async def _record_selection_feedback(
+    project: ProjectModel,
+    scene_id: str,
+    req: SceneSelectionRequest,
+    footage_client: FootageServiceClient,
+) -> None:
+    """Best-effort ``SearchFeedback``; a feedback failure must not undo the selection."""
+    if not req.search_request_id:
+        return
+
+    if req.selection_via in _MANUAL_SELECTION_VIA:
+        feedback_type = "manual_pick"
+        mode = req.selection_via
+    else:
+        mode = req.selection_via or "structured"
+        if req.selected_rank == 1:
+            feedback_type = "top1_pick"
+        elif req.selected_rank is not None and req.selected_rank > 1:
+            feedback_type = "non_top1_pick"
+        else:
+            feedback_type = "manual_pick"
+
+    snapshot = req.search_snapshot or {}
+    raw_text = snapshot.get("text") or snapshot.get("raw_text")
+    feedback = SearchFeedback(
+        request_id=req.search_request_id,
+        project_id=project.id,
+        scene_id=scene_id,
+        feedback_type=feedback_type,  # type: ignore[arg-type]
+        mode=mode,  # type: ignore[arg-type]
+        chosen_footage_id=req.footage_id,
+        rank_of_chosen=req.selected_rank,
+        raw_text=raw_text if isinstance(raw_text, str) else None,
+    )
+    try:
+        await footage_client.submit_feedback(feedback)
+    except Exception as exc:  # noqa: BLE001 - feedback is best-effort
+        logger.warning(
+            "Search feedback failed for project_id=%s scene_id=%s: %s",
+            project.id,
+            scene_id,
+            exc,
+        )
 
 
 async def search_single_scene_footage(
@@ -273,7 +506,12 @@ async def select_scene_footage(
         in_s=req.in_s,
         out_s=req.out_s,
         edits=req.edits,
+        selected_rank=req.selected_rank,
+        selection_via=req.selection_via,
+        search_request_id=req.search_request_id,
+        search_snapshot=req.search_snapshot,
     )
+    await _record_selection_feedback(project, scene_id, req, footage_client)
     return _to_scene_footage_dto(row)
 
 
@@ -429,6 +667,7 @@ async def approve_footage(
     await session.refresh(manifest_row)
 
     playable_urls = await _resolve_playable_urls(manifest_data, footage_client)
+    await _increment_usage(selections, footage_client)
     return ManifestDTO(
         id=manifest_row.id,
         project_id=manifest_row.project_id,
@@ -437,6 +676,26 @@ async def approve_footage(
         playable_urls=playable_urls,
         created_at=manifest_row.created_at,
     )
+
+
+async def _increment_usage(
+    selections: dict[str, SceneFootageModel],
+    footage_client: FootageServiceClient,
+) -> None:
+    """Best-effort usage_count bump for approved library clips (TDD §9.3)."""
+    footage_ids = list(
+        dict.fromkeys(
+            row.footage_id
+            for row in selections.values()
+            if row.selection_source == SelectionSource.LIBRARY.value and row.footage_id
+        )
+    )
+    if not footage_ids:
+        return
+    try:
+        await footage_client.usage_increment(UsageIncrementRequest(footage_ids=footage_ids))
+    except Exception as exc:  # noqa: BLE001 - usage stats must not block approval
+        logger.warning("Usage increment failed for footage_ids=%s: %s", footage_ids, exc)
 
 
 async def get_project_manifest(
