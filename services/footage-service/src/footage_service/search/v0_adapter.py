@@ -1,3 +1,19 @@
+"""MVP 1 ``FootageSearchEngine`` moved behind the ``FootageEnginePort``.
+
+The v0 adapter is kept for the whole of MVP 2 as:
+
+* the safe fallback selected by ``ENGINE_IMPL=v0`` (and for ``manual`` searches
+  when no ``index_rows`` match the current model/template), and
+* the A0 baseline of the eval ablation (TDD §12.4).
+
+It owns the legacy ``search_batch(FootageBatchSearchRequest)`` surface exactly as
+MVP 1 exposed it.  The v0.2 port methods are deliberately unsupported: raising
+``NotImplementedError`` makes a misconfiguration loud instead of silently
+returning v0.1-shaped data.
+"""
+
+from __future__ import annotations
+
 import re
 
 from contracts.api import (
@@ -5,11 +21,17 @@ from contracts.api import (
     FootageBatchSearchResponse,
     FootageCandidate,
     FootageSearchItem,
+    FootageVocabulary,
+    ReindexRunDTO,
+    ReindexScope,
     SceneSearchResult,
+    SearchFeedback,
+    SearchFilters,
+    SearchRequest,
+    SearchResult,
 )
-from contracts.enums import FootageStatus
-from contracts.models import FootageMetadataV0, FootageQueryV0
-from contracts.ports import FootageEnginePort
+from contracts.enums import FootageStatus, IndexStatus
+from contracts.models import FootageDescriptorV2, FootageMetadataV0, FootageQueryV0
 from sqlalchemy import Float, Text, cast, func, literal, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -105,7 +127,13 @@ def classify_coverage(candidates: list[FootageCandidate]) -> str:
     return "weak"
 
 
-class FootageSearchEngine(FootageEnginePort):
+class SearchV0Adapter:
+    """MVP 1 search engine, implementing the v0.1 batch surface.
+
+    The v0.2 ``FootageEnginePort`` methods raise ``NotImplementedError``; use
+    :class:`footage_service.search.hybrid_engine.HybridFootageEngine` for those.
+    """
+
     def __init__(self, session: AsyncSession, s3: S3Storage) -> None:
         self.session = session
         self.s3 = s3
@@ -120,6 +148,15 @@ class FootageSearchEngine(FootageEnginePort):
 
     async def _search_single(self, item: FootageSearchItem) -> SceneSearchResult:
         query = item.query
+        if isinstance(query, FootageQueryV0):
+            return await self._search_v0_item(item, query)
+        # v0.2 queries are routed to the hybrid engine by the router; degrade
+        # gracefully here so a stray call cannot 500.
+        return SceneSearchResult(scene_id=item.scene_id, coverage="missing", candidates=[])
+
+    async def _search_v0_item(
+        self, item: FootageSearchItem, query: FootageQueryV0
+    ) -> SceneSearchResult:
         all_tokens, visual_tokens = extract_query_tokens(query)
         fallback_terms: list[str] = []
         seen_terms: set[str] = set()
@@ -193,3 +230,41 @@ class FootageSearchEngine(FootageEnginePort):
             coverage=coverage,
             candidates=top_candidates,
         )
+
+    # --- v0.2 port surface is not implemented by the legacy engine ---
+    async def upsert_descriptor(
+        self, footage_id: str, d: FootageDescriptorV2
+    ) -> IndexStatus:
+        raise NotImplementedError("SearchV0Adapter does not index v0.2 descriptors")
+
+    async def search(self, req: SearchRequest) -> SearchResult:
+        raise NotImplementedError("SearchV0Adapter does not implement v0.2 search")
+
+    async def search_batch_v2(
+        self, reqs: list[SearchRequest], *, assign: bool = True
+    ) -> list[SearchResult]:
+        raise NotImplementedError("SearchV0Adapter does not implement v0.2 search_batch")
+
+    async def similar(
+        self, footage_id: str, filters: SearchFilters, top_k: int = 8
+    ) -> SearchResult:
+        raise NotImplementedError("SearchV0Adapter does not implement similar")
+
+    async def vocabulary(self, limit_per_group: int = 30) -> FootageVocabulary:
+        raise NotImplementedError("SearchV0Adapter does not implement vocabulary")
+
+    async def record_feedback(self, fb: SearchFeedback) -> None:
+        raise NotImplementedError("SearchV0Adapter does not implement feedback")
+
+    async def reindex(self, scope: ReindexScope) -> ReindexRunDTO:
+        raise NotImplementedError("SearchV0Adapter does not implement reindex")
+
+
+__all__ = [
+    "GOOD_COVERAGE_THRESHOLD",
+    "SearchV0Adapter",
+    "classify_coverage",
+    "compute_candidate_score",
+    "extract_query_tokens",
+    "extract_tokens",
+]

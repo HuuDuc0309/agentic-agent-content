@@ -1,0 +1,742 @@
+"""Hybrid engine: orchestration of layers 2/4/5/6 (TDD §8.13).
+
+Responsibilities
+----------------
+* Verify that ``footage.index_rows`` has rows matching the active
+  ``embedding_model``/``template_variant``.  Requests that need the v0.2 index
+  return ``409`` when none exist; ``manual`` profile falls back to
+  :class:`SearchV0Adapter` (the UI shows a banner).
+* Run Layer 2 → Layer 4 → Layer 5 → Layer 6, gracefully degrading to sparse-only
+  search when :class:`EmbeddingProvider` is unavailable
+  (``stages_skipped['dense']``).
+* Persist one ``footage.search_events`` row per request with ``index_epoch``,
+  ``latency_ms``, ``stages_run`` and ``stages_skipped``; narration is never
+  written to stdout.
+
+Deliberately out of scope for T1-FT-04 (tracked elsewhere):
+Normalizer ``free_text`` (T2-FT-02), ``more_like_this``/``vocabulary``
+(T2-FT-01), rerank (T3-FT-01), assignment (T3-FT-02), calibrated coverage and
+``missing_terms`` (T3-FT-03).
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from dataclasses import dataclass, field
+from typing import Any
+from uuid import uuid4
+
+from contracts.api import (
+    Candidate,
+    FootageBatchSearchRequest,
+    FootageBatchSearchResponse,
+    FootageVocabulary,
+    ReindexRunDTO,
+    ReindexScope,
+    SearchFeedback,
+    SearchFilters,
+    SearchRequest,
+    SearchResult,
+)
+from contracts.enums import (
+    CoverageLevel,
+    ErrorCode,
+    FootageStatus,
+    IndexStatus,
+    MoodType,
+    ShotType,
+)
+from contracts.errors import ErrorDetail
+from contracts.footage_utils import normalize_text, render_embedding_text
+from contracts.models import (
+    FootageDescriptorV2,
+    FootageQueryV0,
+    SceneVisualQueryV2,
+    SearchProfileV1,
+)
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from footage_service.config import Settings
+from footage_service.errors import AppError
+from footage_service.models import FootageItem, FootageSetting, IndexRow, SearchEvent
+from footage_service.providers.embedding import (
+    EmbeddingProvider,
+    EmbeddingUnavailableError,
+)
+from footage_service.s3 import S3Storage
+from footage_service.search import boost as boost_layer
+from footage_service.search import filters as filter_layer
+from footage_service.search import retrieval as retrieval_layer
+from footage_service.search.fusion import (
+    DENSE_WEIGHT,
+    SPARSE_EN_WEIGHT,
+    SPARSE_ORIG_WEIGHT,
+    WeightedList,
+    fuse,
+)
+from footage_service.search.v0_adapter import SearchV0Adapter
+
+logger = logging.getLogger(__name__)
+
+CONTRACT_VERSION = "0.2"
+GOOD_COVERAGE_THRESHOLD = 0.5
+# Modes/profiles that must have a usable v0.2 index; ``manual`` may fall back.
+INDEX_REQUIRED_MODES = {"structured", "probe"}
+
+
+@dataclass
+class HybridSearchDependencies:
+    session: AsyncSession
+    settings: Settings
+    embedding: EmbeddingProvider
+    s3: S3Storage | None = None
+
+
+@dataclass
+class _Prepared:
+    """Request normalization output shared across all layers."""
+
+    parsed_query: SceneVisualQueryV2 | None
+    resolved: filter_layer.ResolvedFilters
+    search_profile: SearchProfileV1
+    free_text: str | None
+    stages_skipped: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class _TextTarget:
+    """English/sparse text assembled from the parsed query."""
+
+    terms: list[str]
+    embedding_text: str
+
+
+class HybridFootageEngine:
+    """MVP 2 hybrid engine (implements the v0.2 ``FootageEnginePort`` surface)."""
+
+    def __init__(self, deps: HybridSearchDependencies) -> None:
+        self.session = deps.session
+        self.settings = deps.settings
+        self.embedding = deps.embedding
+        self.s3 = deps.s3
+
+    # ------------------------------------------------------------------ #
+    # Public API
+    # ------------------------------------------------------------------ #
+    async def search(
+        self,
+        req: SearchRequest,
+        *,
+        search_profile: SearchProfileV1 | None = None,
+    ) -> SearchResult:
+        started = time.perf_counter()
+        request_id = f"sr_{uuid4().hex[:16]}"
+        stages_run: list[str] = ["validate", "filter"]
+
+        prepared = self._prepare(req, search_profile, stages_run)
+        await self._ensure_index_ready(req, prepared)
+
+        if prepared.stages_skipped.get("hybrid"):
+            result = await self._search_v0_fallback(req, request_id, prepared)
+            stages_run.extend(result.stages_run)
+            result.stages_run = stages_run
+            await self._record_event(
+                req=req,
+                request_id=request_id,
+                prepared=prepared,
+                candidates=result.candidates,
+                coverage=str(result.coverage),
+                stages_run=result.stages_run,
+                latency_ms=result.latency_ms,
+                index_epoch=result.index_epoch,
+            )
+            return result
+
+        if req.mode == "browse":
+            candidates = await self._browse(req, prepared)
+            stages_run.append("browse")
+        else:
+            stages_run.append("retrieval")
+            fused = await self._retrieve(req, prepared)
+            stages_run.append("fusion")
+            candidates = await self._rank(req, prepared, fused)
+            stages_run.append("boost")
+
+        coverage = self._classify_coverage(candidates)
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        index_epoch = await self._read_index_epoch()
+
+        result = SearchResult(
+            request_id=request_id,
+            coverage=coverage,
+            candidates=candidates[: req.top_k],
+            parsed_query=prepared.parsed_query,
+            stages_run=stages_run,
+            stages_skipped=prepared.stages_skipped,
+            latency_ms=latency_ms,
+            index_epoch=index_epoch,
+        )
+        await self._record_event(
+            req=req,
+            request_id=request_id,
+            prepared=prepared,
+            candidates=result.candidates,
+            coverage=coverage.value,
+            stages_run=stages_run,
+            latency_ms=latency_ms,
+            index_epoch=index_epoch,
+        )
+        return result
+
+    async def search_batch(
+        self,
+        reqs: list[SearchRequest] | FootageBatchSearchRequest,
+        *,
+        assign: bool = True,
+    ) -> list[SearchResult] | FootageBatchSearchResponse:
+        """v0.2 batch search; also accepts the v0.1 batch request for compat.
+
+        ``assign`` (Tier 10) lands with T3-FT-02 and is accepted but ignored.
+        Scenes run sequentially in T1-FT-04.
+        """
+
+        if isinstance(reqs, FootageBatchSearchRequest):
+            return await self.search_batch_v0(reqs)
+        del assign
+        return [await self.search(req) for req in reqs]
+
+    async def search_batch_v0(
+        self, request: FootageBatchSearchRequest
+    ) -> FootageBatchSearchResponse:
+        """Legacy v0.1 batch entry point, delegated to :class:`SearchV0Adapter`."""
+
+        adapter = self._v0_adapter()
+        return await adapter.search_batch(request)
+
+    async def similar(
+        self, footage_id: str, filters: SearchFilters, top_k: int = 8
+    ) -> SearchResult:
+        raise NotImplementedError("similar is implemented in T2-FT-01")
+
+    async def vocabulary(self, limit_per_group: int = 30) -> FootageVocabulary:
+        raise NotImplementedError("vocabulary is implemented in T2-FT-01")
+
+    async def record_feedback(self, fb: SearchFeedback) -> None:
+        raise NotImplementedError("feedback persistence is implemented in T2-FT-03")
+
+    async def reindex(self, scope: ReindexScope) -> ReindexRunDTO:
+        raise NotImplementedError("reindex is owned by IndexingService")
+
+    async def upsert_descriptor(
+        self, footage_id: str, d: FootageDescriptorV2
+    ) -> IndexStatus:
+        raise NotImplementedError("descriptor upsert is owned by IndexingService")
+
+    # ------------------------------------------------------------------ #
+    # Preparation / index consistency
+    # ------------------------------------------------------------------ #
+    def _prepare(
+        self,
+        req: SearchRequest,
+        search_profile: SearchProfileV1 | None,
+        stages_run: list[str],
+    ) -> _Prepared:
+        profile = search_profile or SearchProfileV1()
+        parsed_query: SceneVisualQueryV2 | None = None
+        stages_skipped: dict[str, str] = {}
+
+        if req.mode == "structured":
+            if req.query is None:
+                raise self._validation_error("query", "query is required for structured mode")
+            parsed_query = req.query
+        elif req.mode == "free_text":
+            if not normalize_text(req.text or ""):
+                raise self._validation_error("text", "text is required for free_text mode")
+            stages_skipped["normalize"] = (
+                "Normalizer (Tier 0) is implemented in T2-FT-02; raw path only"
+            )
+            stages_run.append("raw_text")
+        elif req.mode == "more_like_this":
+            raise AppError(
+                status_code=501,
+                code=ErrorCode.INTERNAL_ERROR,
+                message="more_like_this search is implemented in T2-FT-01",
+            )
+        elif req.mode != "browse":
+            raise self._validation_error("mode", f"unsupported mode {req.mode!r}")
+
+        if req.mode == "structured" and parsed_query is not None:
+            if not normalize_text(parsed_query.visual):
+                raise self._validation_error("visual", "visual is required")
+
+        resolved = filter_layer.resolve_filters(req, profile)
+        return _Prepared(
+            parsed_query=parsed_query,
+            resolved=resolved,
+            search_profile=profile,
+            free_text=normalize_text(req.text) or None,
+            stages_skipped=stages_skipped,
+        )
+
+    async def _index_exists(self) -> bool:
+        stmt = (
+            select(IndexRow.row_id)
+            .where(
+                IndexRow.kind == "primary",
+                IndexRow.embedding_model == self.settings.embedding_model,
+                IndexRow.template_variant == self.settings.template_variant,
+                IndexRow.contract_version == CONTRACT_VERSION,
+            )
+            .limit(1)
+        )
+        return (await self.session.execute(stmt)).first() is not None
+
+    async def _ensure_index_ready(self, req: SearchRequest, prepared: _Prepared) -> None:
+        if await self._index_exists():
+            return
+        if req.profile == "manual":
+            prepared.stages_skipped["hybrid"] = (
+                "no matching index_rows; manual search falls back to SearchV0Adapter"
+            )
+            return
+        raise AppError(
+            status_code=409,
+            code=ErrorCode.CONFLICT_STATE_TRANSITION,
+            message=(
+                "No index_rows match the active embedding model/template; "
+                "reindex footage before searching"
+            ),
+            details=[
+                ErrorDetail(
+                    field="index_rows",
+                    reason="INDEX_STALE",
+                    extra={
+                        "embedding_model": self.settings.embedding_model,
+                        "template_variant": self.settings.template_variant,
+                    },
+                )
+            ],
+        )
+
+    async def _read_index_epoch(self) -> int:
+        setting = await self.session.get(FootageSetting, "index_epoch")
+        if setting is None:
+            return 0
+        try:
+            return int(setting.value)
+        except (TypeError, ValueError):
+            return 0
+
+    # ------------------------------------------------------------------ #
+    # v0 fallback (manual)
+    # ------------------------------------------------------------------ #
+    def _v0_adapter(self) -> SearchV0Adapter:
+        if self.s3 is None:
+            raise AppError(
+                status_code=503,
+                code=ErrorCode.UPSTREAM_UNAVAILABLE,
+                message="SearchV0Adapter fallback requires S3 storage access",
+            )
+        return SearchV0Adapter(session=self.session, s3=self.s3)
+
+    async def _search_v0_fallback(
+        self, req: SearchRequest, request_id: str, prepared: _Prepared
+    ) -> SearchResult:
+        started = time.perf_counter()
+        query = prepared.parsed_query
+        if query is None:
+            # free_text/browse fallback: sparse-only on the raw text via v0 batch.
+            v0_query = FootageQueryV0(
+                visual=(req.text or "footage").strip()[:500] or "footage",
+                keywords=[req.text] if req.text else [],
+            )
+        else:
+            v0_query = FootageQueryV0(
+                visual=query.visual,
+                keywords=query.keywords,
+                min_duration_s=query.min_duration_s,
+                orientation=query.orientation,
+            )
+        from contracts.api import FootageSearchItem
+
+        batch = FootageBatchSearchRequest(
+            queries=[
+                FootageSearchItem(
+                    scene_id=req.context.scene_id or request_id,
+                    query=v0_query,
+                    top_k=req.top_k,
+                )
+            ]
+        )
+        response = await self._v0_adapter().search_batch(batch)
+        scene_result = response.results[0]
+        candidates = [
+            Candidate(
+                footage_id=item.footage.id,
+                footage=item.footage,
+                score=item.score,
+                reasons=item.match_reasons if req.explain else [],
+                breakdown={"v0_score": item.score} if req.explain else {},
+            )
+            for item in scene_result.candidates
+        ]
+        coverage = CoverageLevel.MISSING
+        if scene_result.coverage == "good":
+            coverage = CoverageLevel.GOOD
+        elif scene_result.coverage == "weak":
+            coverage = CoverageLevel.WEAK
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        return SearchResult(
+            request_id=request_id,
+            coverage=coverage,
+            candidates=candidates,
+            parsed_query=prepared.parsed_query,
+            stages_run=["v0_fallback"],
+            stages_skipped=prepared.stages_skipped,
+            latency_ms=latency_ms,
+            index_epoch=await self._read_index_epoch(),
+        )
+
+    # ------------------------------------------------------------------ #
+    # Retrieval / fusion / ranking
+    # ------------------------------------------------------------------ #
+    def _text_target(self, prepared: _Prepared) -> _TextTarget:
+        query = prepared.parsed_query
+        if query is None:
+            return _TextTarget(terms=[], embedding_text=prepared.free_text or "")
+
+        terms: list[str] = []
+        seen: set[str] = set()
+        for term in [
+            *query.keywords,
+            *query.must_have,
+            *query.subjects,
+            *query.actions,
+        ]:
+            cleaned = normalize_text(term)
+            if cleaned and cleaned.casefold() not in seen:
+                seen.add(cleaned.casefold())
+                terms.append(cleaned)
+        if not terms:
+            terms = [query.visual]
+
+        embedding_text = render_embedding_text(
+            query.visual,
+            query.subjects,
+            query.actions,
+            query.setting,
+            variant=self.settings.template_variant,
+        )
+        # ``to_tsquery`` rejects more than 100 terms with "query is too big";
+        # the contract caps these fields, but keep a hard bound for safety.
+        return _TextTarget(
+            terms=terms[: retrieval_layer.SPARSE_QUERY_LIMIT],
+            embedding_text=embedding_text,
+        )
+
+    async def _retrieve(self, req: SearchRequest, prepared: _Prepared) -> list[Any]:
+        target = self._text_target(prepared)
+        weighted_lists: list[WeightedList] = []
+
+        dense_text = target.embedding_text or prepared.free_text or ""
+        dense_skip_reason: str | None = None
+        if not req.smart:
+            dense_skip_reason = "smart=false: sparse only"
+        elif not dense_text:
+            dense_skip_reason = "no embedding text for query"
+        else:
+            try:
+                vectors = await self.embedding.embed_query([dense_text])
+            except EmbeddingUnavailableError as exc:
+                vectors = []
+                dense_skip_reason = f"EmbeddingProvider unavailable: {exc}"
+            if vectors:
+                dense_hits = await retrieval_layer.dense_retrieve(
+                    self.session,
+                    vectors[0],
+                    prepared.resolved,
+                    embedding_model=self.settings.embedding_model,
+                    template_variant=self.settings.template_variant,
+                )
+                weighted_lists.append(
+                    WeightedList(name="dense", weight=DENSE_WEIGHT, hits=dense_hits)
+                )
+            elif dense_skip_reason is None:
+                dense_skip_reason = "EmbeddingProvider returned no vectors"
+
+        if dense_skip_reason is not None:
+            prepared.stages_skipped["dense"] = dense_skip_reason
+
+        if target.terms:
+            en_hits = await retrieval_layer.sparse_en_retrieve(
+                self.session,
+                target.terms,
+                prepared.resolved,
+                embedding_model=self.settings.embedding_model,
+                template_variant=self.settings.template_variant,
+            )
+            weighted_lists.append(
+                WeightedList(name="sparse_en", weight=SPARSE_EN_WEIGHT, hits=en_hits)
+            )
+
+        if prepared.free_text:
+            orig_hits = await retrieval_layer.sparse_orig_retrieve(
+                self.session,
+                prepared.free_text,
+                prepared.resolved,
+                embedding_model=self.settings.embedding_model,
+                template_variant=self.settings.template_variant,
+            )
+            weighted_lists.append(
+                WeightedList(name="sparse_orig", weight=SPARSE_ORIG_WEIGHT, hits=orig_hits)
+            )
+
+        return fuse(weighted_lists)
+
+    async def _rank(
+        self,
+        req: SearchRequest,
+        prepared: _Prepared,
+        fused: list[Any],
+    ) -> list[Candidate]:
+        if not fused:
+            return []
+
+        footage_ids = [item.footage_id for item in fused]
+        facts = await self._load_clip_facts(footage_ids)
+        items = await self._load_items(footage_ids)
+        query = prepared.parsed_query
+        boost_query = boost_layer.build_boost_query(
+            shot_type=_enum(ShotType, query.shot_type if query else None),
+            mood=_enum(MoodType, query.mood if query else None),
+            must_have=list(query.must_have) if query else [],
+            avoid=list(query.avoid) if query else [],
+            resolved=prepared.resolved,
+            est_duration_s=req.context.est_duration_s,
+            search_profile=prepared.search_profile,
+        )
+
+        candidates: list[Candidate] = []
+        for fused_candidate in fused:
+            clip = facts.get(fused_candidate.footage_id)
+            if clip is None:
+                continue
+            boosted = boost_layer.boost_candidate(
+                fused_candidate.rrf_score, clip, boost_query
+            )
+            item = items.get(fused_candidate.footage_id)
+            breakdown = dict(boosted.breakdown)
+            if req.explain:
+                breakdown.update(
+                    {
+                        f"rank_{name}": float(rank)
+                        for name, rank in fused_candidate.channel_ranks.items()
+                    }
+                )
+            candidates.append(
+                Candidate(
+                    footage_id=fused_candidate.footage_id,
+                    footage=self._dto(item) if item is not None else None,
+                    segment=fused_candidate.segment,
+                    score=boosted.raw,
+                    reasons=boosted.reasons if req.explain else [],
+                    flags=boosted.flags,
+                    breakdown=breakdown if req.explain else {},
+                )
+            )
+
+        boost_layer.normalize_candidates(candidates)
+        candidates.sort(key=lambda candidate: (-candidate.score, candidate.footage_id))
+        return candidates
+
+    async def _browse(self, req: SearchRequest, prepared: _Prepared) -> list[Candidate]:
+        """Layer-0-free browsing: apply filters, sort by recency (T2-FT-02 final)."""
+
+        stmt = (
+            select(FootageItem)
+            .where(
+                FootageItem.status == FootageStatus.READY.value,
+                FootageItem.is_active.is_(True),
+            )
+            .order_by(FootageItem.created_at.desc())
+            .limit(req.top_k)
+        )
+        rows = (await self.session.execute(stmt)).scalars().all()
+        excluded = set(prepared.resolved.exclude_footage_ids)
+        candidates = [
+            Candidate(footage_id=row.id, footage=self._dto(row), score=1.0)
+            for row in rows
+            if row.id not in excluded
+        ]
+        return candidates
+
+    async def _load_clip_facts(
+        self, footage_ids: list[str]
+    ) -> dict[str, boost_layer.ClipFacts]:
+        stmt = (
+            select(
+                IndexRow.footage_id,
+                IndexRow.embedding_text,
+                IndexRow.shot_type,
+                IndexRow.mood,
+                IndexRow.orientation,
+                IndexRow.duration_s,
+                IndexRow.topic_tags,
+                IndexRow.needs_review,
+            )
+            .where(
+                IndexRow.footage_id.in_(footage_ids),
+                IndexRow.kind == "primary",
+                IndexRow.embedding_model == self.settings.embedding_model,
+                IndexRow.template_variant == self.settings.template_variant,
+            )
+        )
+        facts: dict[str, boost_layer.ClipFacts] = {}
+        for row in (await self.session.execute(stmt)).all():
+            mapping = getattr(row, "_mapping", None)
+            values = dict(mapping) if mapping is not None else {}
+            footage_id = str(values.get("footage_id", row[0]))
+            orientation = values.get("orientation")
+            facts[footage_id] = boost_layer.ClipFacts(
+                footage_id=footage_id,
+                shot_type=str(values.get("shot_type") or "unknown"),
+                mood=str(values.get("mood") or "unknown"),
+                orientation=(
+                    None if orientation in (None, "", "unknown") else str(orientation)
+                ),
+                duration_s=values.get("duration_s"),
+                topic_tags=tuple(values.get("topic_tags") or ()),
+                embedding_text=str(values.get("embedding_text") or ""),
+                needs_review=bool(values.get("needs_review", False)),
+            )
+        return facts
+
+    async def _load_items(self, footage_ids: list[str]) -> dict[str, FootageItem]:
+        if not footage_ids:
+            return {}
+        stmt = select(FootageItem).where(FootageItem.id.in_(footage_ids))
+        return {
+            item.id: item
+            for item in (await self.session.execute(stmt)).scalars().all()
+        }
+
+    def _dto(self, item: FootageItem) -> Any:
+        from footage_service.models import footage_row_to_dto
+
+        proxy_url = thumbnail_url = None
+        if self.s3 is not None:
+            proxy_url, thumbnail_url = self.s3.presign_item_urls(
+                item.proxy_key, item.thumbnail_key
+            )
+        return footage_row_to_dto(item, proxy_url=proxy_url, thumbnail_url=thumbnail_url)
+
+    @staticmethod
+    def _classify_coverage(candidates: list[Candidate]) -> CoverageLevel:
+        if not candidates:
+            return CoverageLevel.MISSING
+        if candidates[0].score >= GOOD_COVERAGE_THRESHOLD:
+            return CoverageLevel.GOOD
+        return CoverageLevel.WEAK
+
+    # ------------------------------------------------------------------ #
+    # Persistence and logging
+    # ------------------------------------------------------------------ #
+    async def _record_event(
+        self,
+        *,
+        req: SearchRequest,
+        request_id: str,
+        prepared: _Prepared,
+        candidates: list[Candidate],
+        coverage: str,
+        stages_run: list[str],
+        latency_ms: int,
+        index_epoch: int,
+    ) -> None:
+        event = SearchEvent(
+            request_id=request_id,
+            mode=req.mode,
+            profile=req.profile,
+            project_id=req.context.project_id,
+            scene_id=req.context.scene_id,
+            topic_id=req.context.topic_id,
+            request=_safe_payload(req),
+            parsed_query=(
+                prepared.parsed_query.model_dump(mode="json")
+                if prepared.parsed_query is not None
+                else None
+            ),
+            candidates=[
+                {
+                    "footage_id": candidate.footage_id,
+                    "score": candidate.score,
+                    "verdict": candidate.verdict.value,
+                    "breakdown": candidate.breakdown,
+                    "flags": candidate.flags,
+                }
+                for candidate in candidates
+            ],
+            coverage=coverage,
+            stages_run=stages_run,
+            stages_skipped=prepared.stages_skipped,
+            latency_ms=latency_ms,
+            llm_calls=[],
+            llm_cost_usd=0,
+            index_epoch=index_epoch,
+        )
+        self.session.add(event)
+        await self.session.flush()
+
+        # Never log narration or raw query text: only counters.
+        logger.info(
+            "footage.search request_id=%s mode=%s profile=%s coverage=%s "
+            "candidates=%d stages_skipped=%s latency_ms=%d index_epoch=%d",
+            request_id,
+            req.mode,
+            req.profile,
+            coverage,
+            len(candidates),
+            sorted(prepared.stages_skipped),
+            latency_ms,
+            index_epoch,
+        )
+
+    # ------------------------------------------------------------------ #
+    # Helpers
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _validation_error(field: str, message: str) -> AppError:
+        return AppError(
+            status_code=422,
+            code=ErrorCode.VALIDATION_ERROR,
+            message=message,
+            details=[ErrorDetail(field=field, reason="INVALID_QUERY")],
+        )
+
+
+def _enum(enum_cls: type[Any], value: Any) -> Any:
+    if value is None or isinstance(value, enum_cls):
+        return value
+    try:
+        return enum_cls(value)
+    except ValueError:
+        return None
+
+
+def _safe_payload(req: SearchRequest) -> dict[str, Any]:
+    """Persist the request without narration content (privacy, TDD §8.13)."""
+
+    payload = req.model_dump(mode="json")
+    context = payload.get("context")
+    if isinstance(context, dict):
+        context.pop("narration", None)
+    return payload
+
+
+__all__ = [
+    "CONTRACT_VERSION",
+    "HybridFootageEngine",
+    "HybridSearchDependencies",
+]
