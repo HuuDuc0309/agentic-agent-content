@@ -12,6 +12,7 @@ import type {
   FootageDescriptorV2,
   FootageItemDTO,
   FootageListResponse,
+  FootageFeedbackResponse,
   FootageMetadataPatchRequest,
   FootageMetadataV0,
   FootageStatus,
@@ -24,6 +25,7 @@ import type {
   ProjectCreateRequest,
   ProjectDTO,
   ProjectDetailDTO,
+  PrefetchStatusResponse,
   ReindexRunDTO,
   ReindexScope,
   SceneFootageDTO,
@@ -32,6 +34,8 @@ import type {
   SceneSingleSearchRequest,
   ScriptSaveRequest,
   ScriptVersionDTO,
+  SearchBatchV2Response,
+  SearchFeedback,
   SearchMode,
   SearchProfileName,
   SearchRequest,
@@ -230,14 +234,6 @@ export const api = {
         body: JSON.stringify(body),
       },
     ),
-  selectSceneFootage: (projectId: string, sceneId: string, body: SceneSelectionRequest) =>
-    requestJson<SceneFootageDTO>(
-      `/api/projects/${encodeURIComponent(projectId)}/scenes/${encodeURIComponent(sceneId)}/selection`,
-      {
-        method: "PUT",
-        body: JSON.stringify(body),
-      },
-    ),
   aiGenMockScene: (projectId: string, sceneId: string, body?: AiGenMockRequest) =>
     requestJson<SceneFootageDTO>(
       `/api/projects/${encodeURIComponent(projectId)}/scenes/${encodeURIComponent(sceneId)}/ai-gen-mock`,
@@ -252,6 +248,53 @@ export const api = {
     }),
   getManifest: (projectId: string) =>
     requestJson<ManifestDTO>(`/api/projects/${encodeURIComponent(projectId)}/manifest`),
+
+  // --- MVP 2: Verify Page v2 (TDD §9, §10.6, §11.2) ---
+  /** Poll prefetch coverage + per-scene `SearchResult` until every scene is covered. */
+  getCandidates: (projectId: string) =>
+    requestJson<PrefetchStatusResponse>(
+      `/api/projects/${encodeURIComponent(projectId)}/footage/candidates`,
+    ),
+  /** `profile="verify"` returns `202` (async prefetch); `profile="probe"` returns `200`. */
+  prefetchProjectFootage: (
+    projectId: string,
+    profile: "probe" | "verify" = "verify",
+  ) =>
+    requestJson<SearchBatchV2Response>(
+      `/api/projects/${encodeURIComponent(projectId)}/footage/prefetch`,
+      {
+        method: "POST",
+        body: JSON.stringify({ profile }),
+      },
+    ),
+  /** Manual search for one scene; `options.signal` aborts the previous keystroke's request. */
+  searchSceneFootage: (
+    projectId: string,
+    sceneId: string,
+    body: SearchRequest,
+    options?: { signal?: AbortSignal },
+  ) =>
+    requestJson<SearchResult>(
+      `/api/projects/${encodeURIComponent(projectId)}/scenes/${encodeURIComponent(sceneId)}/footage/search`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+        signal: options?.signal,
+      },
+    ),
+  selectSceneFootage: (projectId: string, sceneId: string, body: SceneSelectionRequest) =>
+    requestJson<SceneFootageDTO>(
+      `/api/projects/${encodeURIComponent(projectId)}/scenes/${encodeURIComponent(sceneId)}/footage/select`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      },
+    ),
+  sendFootageFeedback: (body: SearchFeedback) =>
+    requestJson<FootageFeedbackResponse>("/api/footage/feedback", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
 
   // Footage Library
   listFootage: (params?: FootageListParams) => {

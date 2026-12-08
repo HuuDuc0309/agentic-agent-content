@@ -588,6 +588,32 @@ export interface SearchFeedback {
   raw_text?: string | null;
 }
 
+export interface FootageFeedbackResponse {
+  ok: boolean;
+  id?: string | null;
+  request_id: string;
+}
+
+export interface SearchBatchV2Response {
+  results: SearchResult[];
+  accepted: boolean;
+}
+
+/**
+ * `GET /api/projects/{id}/footage/candidates` — prefetch status + per-scene
+ * `SearchResult` keyed by `scene_id` (TDD §10.6).
+ */
+export interface PrefetchStatusResponse {
+  project_id: string;
+  script_version: number;
+  ready: boolean;
+  total_scenes: number;
+  completed_scenes: number;
+  current_index_epoch: number;
+  results_index_epoch?: number | null;
+  results: Record<string, SearchResult>;
+}
+
 export interface FootageVocabulary {
   vocab_version: string;
   clip_count: number;
