@@ -61,7 +61,11 @@ def build_fallback_prompt(request: AgentChatRequest, diff_block: str | None) -> 
         "[SESSION_RECOVERY]",
         "The previous SDK session could not be resumed. Continue seamlessly using this "
         "conversation summary and the workspace context files (`context/project_params.json`, "
-        "`context/current_script.json`, `.claude/skills/topic-guide/SKILL.md`).",
+        "`context/current_script.json`, `.claude/skills/topic-guide/SKILL.md`, "
+        "`.claude/skills/footage-query-guide/SKILL.md`).",
+        "When writing footage queries, follow `.claude/skills/footage-query-guide/SKILL.md`, "
+        "and only call `probe_footage` at the three allowed moments (after a full draft, on an "
+        "explicit coverage check, or to re-check one rewritten scene).",
     ]
 
     if request.recent_messages:

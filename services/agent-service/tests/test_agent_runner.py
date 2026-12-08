@@ -163,6 +163,8 @@ async def test_agent_runner_streams_sse_and_injects_diff_on_resume(
     assert recorded_calls[0][1].resume is None
     assert recorded_calls[0][1].disallowed_tools == ["Bash", "WebSearch", "WebFetch", "Agent"]
     assert recorded_calls[0][1].setting_sources == ["project"]
+    assert "mcp__content_tools__footage_vocabulary" in recorded_calls[0][1].allowed_tools
+    assert "mcp__content_tools__probe_footage" in recorded_calls[0][1].allowed_tools
 
     row = await db_session.get(AgentSession, "proj_1")
     assert row is not None
@@ -261,6 +263,8 @@ async def test_agent_runner_resume_fallback_to_fresh_session(
     assert calls[1][1] is None
     assert "[SESSION_RECOVERY]" in calls[1][0]
     assert "Hãy tạo outline 3 scene" in calls[1][0]
+    assert ".claude/skills/footage-query-guide/SKILL.md" in calls[1][0]
+    assert "probe_footage" in calls[1][0]
 
     assert [e.event for e in events] == [SSEEventType.TEXT_DELTA, SSEEventType.DONE]
     assert events[-1].data["sdk_session_id"] == "fresh_sess_2"

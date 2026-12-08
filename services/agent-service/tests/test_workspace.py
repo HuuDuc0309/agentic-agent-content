@@ -2,10 +2,13 @@ import json
 from pathlib import Path
 
 import pytest
-from contracts.enums import ErrorCode
+from contracts.enums import ErrorCode, ShotType
+from contracts.models import SearchProfileV1, TopicConfig
 
 from agent_service.errors import AppError
 from agent_service.workspace import (
+    render_claude_md,
+    render_footage_query_guide_md,
     resolve_workspace_dir,
     sync_workspace,
     update_current_script_mirror,
@@ -112,3 +115,96 @@ def test_validate_project_id_rejects_traversal(bad_id: str, tmp_path: Path):
 
     with pytest.raises(AppError):
         resolve_workspace_dir(tmp_path, bad_id)
+
+
+def _topic_with_profile(**profile_kwargs) -> TopicConfig:
+    return TopicConfig(
+        writing_skill="Viết súc tích.",
+        structure_hint=["Hook", "Giải pháp"],
+        footage_hints=SearchProfileV1(**profile_kwargs),
+    )
+
+
+def test_render_footage_query_guide_injects_profile_values():
+    topic_config = _topic_with_profile(
+        preferred_terms=["barista", "pourover"],
+        avoid_default=["corporate office"],
+        boost_topic_tags=["coffee"],
+        default_shot_types=[ShotType.CLOSE_UP],
+        facet_keys=["time_of_day"],
+        orientation_mode="strict",
+    )
+    params = make_project_params()  # aspect_ratio "9:16"
+
+    text = render_footage_query_guide_md("top_coffee", 4, topic_config, params)
+
+    assert "name: footage-query-guide" in text
+    assert "top_coffee" in text
+    assert "`barista`" in text
+    assert "`pourover`" in text
+    assert "`corporate office`" in text
+    assert "`coffee`" in text
+    assert "`close_up`" in text
+    assert "`time_of_day`" in text
+    assert "orientation_mode: strict" in text
+    assert "orientation: vertical" in text
+    # Core rules from TDD §10.3
+    assert "8–40 words" in text
+    assert "alt_visuals" in text
+    assert "footage_vocabulary" in text
+    assert "probe_footage" in text
+    assert "at most once" in text
+
+
+def test_render_footage_query_guide_handles_empty_profile():
+    text = render_footage_query_guide_md(
+        "top_empty", 1, make_topic_config(), make_project_params()
+    )
+    assert "No `preferred_terms` configured" in text
+    assert "No `default_shot_types`" in text
+    assert "orientation_mode: prefer" in text
+
+
+def test_sync_workspace_refreshes_footage_guide_but_preserves_editable_files(
+    tmp_path: Path,
+):
+    workspace_dir = tmp_path / "agent_content_workspace"
+    base_kwargs = dict(
+        workspace_dir=workspace_dir,
+        project_id="proj_1",
+        topic_id="top_tech",
+        topic_version=1,
+        params=make_project_params(),
+        current_script_version=1,
+        current_script=make_script(),
+    )
+
+    sync_workspace(topic_config=_topic_with_profile(preferred_terms=["aaaa"]), **base_kwargs)
+    footage_skill = workspace_dir / ".claude" / "skills" / "footage-query-guide" / "SKILL.md"
+    assert "`aaaa`" in footage_skill.read_text(encoding="utf-8")
+
+    # Simulate user edits to the bootstrap files.
+    claude_md = workspace_dir / "CLAUDE.md"
+    claude_md.write_text("# MY CUSTOM AGENT INSTRUCTIONS\n", encoding="utf-8")
+    topic_skill = workspace_dir / ".claude" / "skills" / "topic-guide" / "SKILL.md"
+    topic_skill.write_text("---\nname: my-custom\n---\n", encoding="utf-8")
+
+    # Second sync with a changed profile.
+    sync_workspace(
+        topic_config=_topic_with_profile(preferred_terms=["bbbb"]),
+        **base_kwargs,
+    )
+
+    refreshed = footage_skill.read_text(encoding="utf-8")
+    assert "`bbbb`" in refreshed
+    assert "`aaaa`" not in refreshed
+    # User-owned files are untouched.
+    assert "MY CUSTOM AGENT INSTRUCTIONS" in claude_md.read_text(encoding="utf-8")
+    assert "my-custom" in topic_skill.read_text(encoding="utf-8")
+
+
+def test_render_claude_md_lists_new_tools_and_skill():
+    text = render_claude_md("proj_1", "top_tech", 2)
+    assert "footage_vocabulary" in text
+    assert "probe_footage" in text
+    assert ".claude/skills/footage-query-guide/SKILL.md" in text
