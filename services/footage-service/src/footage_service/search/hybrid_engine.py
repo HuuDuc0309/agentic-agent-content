@@ -40,8 +40,10 @@ T2-FT-03 adds the probe-optimised batch path:
 * :meth:`HybridFootageEngine.assign_scenes` is the Layer 10 Hungarian
   assignment (T3-FT-02, :mod:`footage_service.search.assignment`).
 
-Deliberately out of scope (tracked elsewhere): rerank (T3-FT-01),
-calibrated coverage and ``missing_terms`` (T3-FT-03).
+Deliberately out of scope (tracked elsewhere): calibrated coverage and
+``missing_terms`` (T3-FT-03).  Layer 8 Rerank B lives in
+:mod:`footage_service.search.rerank_b` and runs after Layer 6 boost for
+eligible profiles (T3-FT-01).
 """
 
 from __future__ import annotations
@@ -112,6 +114,7 @@ from footage_service.search.fusion import (
     fuse,
 )
 from footage_service.search.normalizer import Normalizer
+from footage_service.search.rerank_b import RerankB
 from footage_service.search.v0_adapter import SearchV0Adapter
 from footage_service.text_prep import tokenize
 from footage_service.vocabulary import build_vocabulary
@@ -271,6 +274,10 @@ class HybridFootageEngine:
             stages_run.append("fusion")
             candidates = await self._rank(req, prepared, fused)
             stages_run.append("boost")
+            # Layer 8: LLM listwise rerank (TDD §8.8). Gated inside RerankB so
+            # ``probe``/``fast_raw``/flag-off never reach the provider.
+            if req.mode != "more_like_this":
+                candidates = await self._rerank_b(req, prepared, candidates, stages_run)
 
         coverage = self._classify_coverage(candidates)
         latency_ms = int((time.perf_counter() - started) * 1000)
@@ -1003,6 +1010,44 @@ class HybridFootageEngine:
         boost_layer.normalize_candidates(candidates)
         candidates.sort(key=lambda candidate: (-candidate.score, candidate.footage_id))
         return candidates
+
+    async def _rerank_b(
+        self,
+        req: SearchRequest,
+        prepared: _Prepared,
+        candidates: list[Candidate],
+        stages_run: list[str],
+    ) -> list[Candidate]:
+        """Layer 8: listwise LLM rerank with cost guard (TDD §8.8, §14.3).
+
+        Gating lives in :class:`RerankB`; this method only checks it first so a
+        disabled/non-eligible request never instantiates an LLM client.  The
+        stage always degrades to the pre-rerank order instead of raising.
+        """
+
+        skip = RerankB.skip_reason(
+            req, self.settings, candidates, prepared.parsed_query
+        )
+        if skip is not None:
+            prepared.stages_skipped.setdefault("rerank_b", skip)
+            return candidates
+
+        outcome = await RerankB(
+            self.session,
+            self.settings,
+            llm=self._llm_provider(),
+        ).rerank(
+            req,
+            prepared.parsed_query,
+            candidates,
+            current_cost_usd=prepared.llm_cost_usd,
+            stages_skipped=prepared.stages_skipped,
+        )
+        if outcome.ran:
+            stages_run.append("rerank_b")
+        prepared.llm_calls.extend(outcome.llm_calls)
+        prepared.llm_cost_usd += outcome.llm_cost_usd
+        return outcome.candidates
 
     async def _browse(self, req: SearchRequest, prepared: _Prepared) -> list[Candidate]:
         """Browse mode: filters only, newest clips first (TDD §9.1).
