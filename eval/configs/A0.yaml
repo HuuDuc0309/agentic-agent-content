@@ -1,0 +1,16 @@
+# A0 — SearchV0Adapter baseline (TDD §12.4). MVP 1 keyword search, no hybrid stack.
+id: A0
+description: SearchV0Adapter baseline (MVP 1)
+engine_impl: v0
+ENABLE_MULTI_QUERY: false
+ENABLE_RERANK_A: false
+ENABLE_RERANK_B: false
+W_DENSE_ALT: 0.0
+W_SPARSE_EN: 0.0
+W_SPARSE_ORIG: 0.0
+RRF_K: 60
+template_variant: natural
+embedding_model: none
+rerank_model: none
+prompt_version: none
+calibration_id: null

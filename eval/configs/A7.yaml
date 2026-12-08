@@ -1,0 +1,19 @@
+# A7 — A6 plus Rerank B, the LLM listwise rerank (TDD §12.4, §8.8).
+# A8 (Visual verify) is out of scope for MVP 2.
+id: A7
+description: A6 plus Rerank B (LLM listwise)
+engine_impl: hybrid
+ENABLE_MULTI_QUERY: true
+ENABLE_RERANK_A: true
+ENABLE_RERANK_B: true
+ENABLE_BOOST: true
+W_DENSE_ALT: 0.6
+W_SPARSE_EN: 0.5
+W_SPARSE_ORIG: 0.3
+RRF_K: 60
+RERANK_A_ALPHA: 0.7
+template_variant: natural
+embedding_model: gemini/gemini-embedding-001
+rerank_model: llm-listwise
+prompt_version: rerank-b-v1
+calibration_id: null

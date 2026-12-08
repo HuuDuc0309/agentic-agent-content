@@ -1,0 +1,18 @@
+# A6 — A5 plus Rerank A, the cross-encoder (TDD §12.4, §8.7).
+id: A6
+description: A5 plus Rerank A (cross-encoder)
+engine_impl: hybrid
+ENABLE_MULTI_QUERY: true
+ENABLE_RERANK_A: true
+ENABLE_RERANK_B: false
+ENABLE_BOOST: true
+W_DENSE_ALT: 0.6
+W_SPARSE_EN: 0.5
+W_SPARSE_ORIG: 0.3
+RRF_K: 60
+RERANK_A_ALPHA: 0.7
+template_variant: natural
+embedding_model: gemini/gemini-embedding-001
+rerank_model: cross-encoder
+prompt_version: none
+calibration_id: null

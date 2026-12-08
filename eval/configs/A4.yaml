@@ -1,0 +1,17 @@
+# A4 — A3 plus the boost/penalty stage (TDD §12.4, §8.6).
+id: A4
+description: A3 plus boost/penalty
+engine_impl: hybrid
+ENABLE_MULTI_QUERY: false
+ENABLE_RERANK_A: false
+ENABLE_RERANK_B: false
+ENABLE_BOOST: true
+W_DENSE_ALT: 0.6
+W_SPARSE_EN: 0.5
+W_SPARSE_ORIG: 0.3
+RRF_K: 60
+template_variant: natural
+embedding_model: gemini/gemini-embedding-001
+rerank_model: none
+prompt_version: none
+calibration_id: null

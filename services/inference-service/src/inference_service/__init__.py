@@ -1,0 +1,1 @@
+"""Inference Service package for MVP 2 (embedding gateway and rerank stub)."""

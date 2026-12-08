@@ -1,0 +1,16 @@
+# A2 — sparse only, English plus original language (TDD §12.4).
+id: A2
+description: Sparse only (English and original)
+engine_impl: hybrid
+ENABLE_MULTI_QUERY: false
+ENABLE_RERANK_A: false
+ENABLE_RERANK_B: false
+W_DENSE_ALT: 0.0
+W_SPARSE_EN: 0.5
+W_SPARSE_ORIG: 0.3
+RRF_K: 60
+template_variant: natural
+embedding_model: gemini/gemini-embedding-001
+rerank_model: none
+prompt_version: none
+calibration_id: null

@@ -1,0 +1,21 @@
+{
+  "note": "Synthetic mini catalog for --smoke. Each clip's English description is embedded by a deterministic hash so the smoke run needs no model, database or network.",
+  "clips": [
+    {"footage_id": "ft_a1", "title": "Sac pin dien thoai", "embedding_text": "close-up of a hand plugging a charger into a smartphone, battery percentage rising on the screen", "keywords": ["charging", "battery", "smartphone"], "original_text": "canh sac pin dien thoai bang cu sac"},
+    {"footage_id": "ft_c9", "title": "Pin du phong", "embedding_text": "a hand holding a power bank next to a smartphone on a desk", "keywords": ["battery", "power bank"], "original_text": "cam pin du phong ben dien thoai"},
+    {"footage_id": "ft_k3", "title": "Rut sac laptop", "embedding_text": "unplugging a charger from a laptop and closing the lid", "keywords": ["charger", "laptop"], "original_text": "rut sac laptop va gap may lai"},
+    {"footage_id": "ft_a4", "title": "Go laptop", "embedding_text": "hands typing on a laptop in a bright coworking space with large windows", "keywords": ["laptop", "typing"], "original_text": "hai tay go laptop noi lam viec sang"},
+    {"footage_id": "ft_a7", "title": "Hop laptop", "embedding_text": "opening a laptop box and lifting the device out of the packaging", "keywords": ["laptop", "unboxing"], "original_text": "mo hop laptop moi"},
+    {"footage_id": "ft_b2", "title": "Pha latte", "embedding_text": "barista pouring steamed milk into an espresso cup, latte art forming on the surface", "keywords": ["coffee", "latte", "barista"], "original_text": "nguoi pha ca phe sua latte tai quan"},
+    {"footage_id": "ft_b4", "title": "Hat ca phe", "embedding_text": "roasted coffee beans falling into a grinder hopper", "keywords": ["coffee", "beans"], "original_text": "hat ca phe rang do vao may xay"},
+    {"footage_id": "ft_d5", "title": "Xe may dem mua", "embedding_text": "wide shot of a motorbike crossing a rainy city intersection at night, headlights reflecting", "keywords": ["motorbike", "rain", "city", "night"], "original_text": "xe may chay duoi mua trong thanh pho dem"},
+    {"footage_id": "ft_d6", "title": "Duong pho dem", "embedding_text": "rainy city street at night with traffic lights and wet asphalt", "keywords": ["rain", "city", "night"], "original_text": "duong pho dem mua nhin tu via he"},
+    {"footage_id": "ft_d8", "title": "Xe dap ngay nang", "embedding_text": "a bicycle riding through a sunny park in the daytime", "keywords": ["bicycle", "park"], "original_text": "xe dap chay trong cong vien ngay nang"},
+    {"footage_id": "ft_e2", "title": "Tho phao", "embedding_text": "person looking relieved with a soft smile, exhaling slowly in a bright room", "keywords": ["relief", "calm", "smile"], "original_text": "nguoi tho phao nhe ca nguoi trong phong sang"},
+    {"footage_id": "ft_e9", "title": "Cau gian", "embedding_text": "person frowning and rubbing their temples, stressed at a desk", "keywords": ["stress", "frown"], "original_text": "nguoi cau co ve met moi"},
+    {"footage_id": "ft_g1", "title": "Bieu do tang", "embedding_text": "a chart on a screen with numbers climbing fast, bars growing upward", "keywords": ["growth", "chart"], "original_text": "bieu do tang truong tren man hinh"},
+    {"footage_id": "ft_g4", "title": "May tinh", "embedding_text": "a calculator showing a total on a wooden table", "keywords": ["numbers", "calculator"], "original_text": "may tinh cam tay hien tong"},
+    {"footage_id": "ft_n1", "title": "Ho boi", "embedding_text": "a swimmer doing laps in an indoor pool", "keywords": ["swimming", "pool"], "original_text": "nguoi boi trong ho boi"},
+    {"footage_id": "ft_z1", "title": "Canh cay", "embedding_text": "green leaves moving in the wind", "keywords": ["leaves", "wind"], "original_text": "la cay rung trong gio"}
+  ]
+}
