@@ -40,10 +40,17 @@ T2-FT-03 adds the probe-optimised batch path:
 * :meth:`HybridFootageEngine.assign_scenes` is the Layer 10 Hungarian
   assignment (T3-FT-02, :mod:`footage_service.search.assignment`).
 
-Deliberately out of scope (tracked elsewhere): calibrated coverage and
-``missing_terms`` (T3-FT-03).  Layer 8 Rerank B lives in
-:mod:`footage_service.search.rerank_b` and runs after Layer 6 boost for
-eligible profiles (T3-FT-01).
+T3-FT-03 adds Layer 11:
+
+* :mod:`footage_service.search.coverage` classifies the merged candidate list
+  with the calibrated ``T_low``/``T_high`` read from ``footage.calibration``
+  (defaults ``0.30``/``0.65`` until calibrated), computes ``missing_terms`` with
+  one zero-LLM SQL query and persists ``calibration_id`` on every
+  ``footage.search_events`` row.
+
+Deliberately out of scope (tracked elsewhere): Visual verify (Layer 9, Phase 4).
+Layer 8 Rerank B lives in :mod:`footage_service.search.rerank_b` and runs after
+Layer 6 boost for eligible profiles (T3-FT-01).
 """
 
 from __future__ import annotations
@@ -92,6 +99,7 @@ from contracts.models import (
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from footage_service.calibration import CalibrationStore
 from footage_service.config import Settings
 from footage_service.errors import AppError
 from footage_service.models import FootageItem, FootageSetting, IndexRow, SearchEvent
@@ -103,6 +111,7 @@ from footage_service.providers.llm import LLMProvider
 from footage_service.s3 import S3Storage
 from footage_service.search import assignment as assignment_layer
 from footage_service.search import boost as boost_layer
+from footage_service.search import coverage as coverage_layer
 from footage_service.search import filters as filter_layer
 from footage_service.search import retrieval as retrieval_layer
 from footage_service.search.fusion import (
@@ -122,7 +131,9 @@ from footage_service.vocabulary import build_vocabulary
 logger = logging.getLogger(__name__)
 
 CONTRACT_VERSION = "0.2"
-GOOD_COVERAGE_THRESHOLD = 0.5
+# Layer 11 (TDD §8.11) reads verdicts/candidates from the top-5 only, so the
+# widened candidate window has to cover it even when ``top_k`` is 1.
+LAYER_CANDIDATE_LIMIT = 20
 # Modes/profiles that must have a usable v0.2 index; ``manual`` may fall back.
 INDEX_REQUIRED_MODES = {"structured", "probe"}
 # Layer 1 fold-in bound (TDD §8.2, SceneVisualQueryV2.avoid max_length=5).
@@ -190,6 +201,7 @@ class HybridFootageEngine:
         self.s3 = deps.s3
         self.llm = deps.llm
         self._owns_llm = False
+        self._calibration: CalibrationStore | None = None
 
     # ------------------------------------------------------------------ #
     # Public API
@@ -279,7 +291,16 @@ class HybridFootageEngine:
             if req.mode != "more_like_this":
                 candidates = await self._rerank_b(req, prepared, candidates, stages_run)
 
-        coverage = self._classify_coverage(candidates)
+        # Layers 10/11 need the wider window, not just ``top_k``: assignment
+        # reads each scene's top-5 and the verdict branch reads top-5 too.
+        ranked = candidates[: max(req.top_k, LAYER_CANDIDATE_LIMIT)]
+        t_low, t_high, calibration_id = await self._calibration_thresholds()
+        coverage = coverage_layer.classify_coverage(ranked, t_low, t_high)
+        missing_terms: list[str] = []
+        if coverage != CoverageLevel.GOOD and prepared.parsed_query is not None:
+            missing_terms = await self._missing_terms(
+                prepared.parsed_query, prepared.resolved
+            )
         latency_ms = int((time.perf_counter() - started) * 1000)
         index_epoch = await self._read_index_epoch()
 
@@ -288,6 +309,7 @@ class HybridFootageEngine:
             coverage=coverage,
             candidates=candidates[: req.top_k],
             parsed_query=prepared.parsed_query,
+            missing_terms=missing_terms,
             stages_run=stages_run,
             stages_skipped=prepared.stages_skipped,
             latency_ms=latency_ms,
@@ -302,6 +324,7 @@ class HybridFootageEngine:
             stages_run=stages_run,
             latency_ms=latency_ms,
             index_epoch=index_epoch,
+            calibration_id=calibration_id,
         )
         return result
 
@@ -1162,12 +1185,43 @@ class HybridFootageEngine:
         return footage_row_to_dto(item, proxy_url=proxy_url, thumbnail_url=thumbnail_url)
 
     @staticmethod
-    def _classify_coverage(candidates: list[Candidate]) -> CoverageLevel:
-        if not candidates:
-            return CoverageLevel.MISSING
-        if candidates[0].score >= GOOD_COVERAGE_THRESHOLD:
-            return CoverageLevel.GOOD
-        return CoverageLevel.WEAK
+    def _classify_coverage(
+        candidates: list[Candidate],
+        t_low: float = coverage_layer.DEFAULT_T_LOW,
+        t_high: float = coverage_layer.DEFAULT_T_HIGH,
+    ) -> CoverageLevel:
+        """Layer 11 (kept for callers that only have candidates at hand)."""
+
+        return coverage_layer.classify_coverage(candidates, t_low, t_high)
+
+    async def _calibration_thresholds(self) -> tuple[float, float, str | None]:
+        """Active ``footage.calibration`` thresholds, read once per engine.
+
+        Falls back to ``T_low=0.30 / T_high=0.65`` (TDD §12.5) until the
+        calibration CLI has written an active row.
+        """
+
+        if self._calibration is None:
+            self._calibration = CalibrationStore(
+                self.session,
+                embedding_model=self.settings.embedding_model,
+                template_variant=self.settings.template_variant,
+            )
+        return await self._calibration.get()
+
+    async def _missing_terms(
+        self, parsed_query: SceneVisualQueryV2, resolved: filter_layer.ResolvedFilters
+    ) -> list[str]:
+        """Zero-LLM ``missing_terms`` over the same clip scope as the search."""
+
+        restrict = resolved.restrict_to_footage_ids
+        try:
+            return await coverage_layer.compute_missing_terms(
+                self.session, parsed_query, restrict_to_footage_ids=restrict
+            )
+        except Exception as exc:  # noqa: BLE001 - coverage must never fail a search
+            logger.warning("missing_terms computation failed: %s", exc)
+            return []
 
     # ------------------------------------------------------------------ #
     # Persistence and logging
@@ -1183,6 +1237,7 @@ class HybridFootageEngine:
         stages_run: list[str],
         latency_ms: int,
         index_epoch: int,
+        calibration_id: str | None = None,
     ) -> None:
         event = SearchEvent(
             request_id=request_id,
@@ -1214,6 +1269,7 @@ class HybridFootageEngine:
             llm_calls=prepared.llm_calls,
             llm_cost_usd=prepared.llm_cost_usd,
             index_epoch=index_epoch,
+            calibration_id=calibration_id,
         )
         self.session.add(event)
         await self.session.flush()
