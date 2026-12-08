@@ -1,4 +1,5 @@
 from enum import StrEnum
+from typing import Literal
 
 
 class ProjectStatus(StrEnum):
@@ -71,3 +72,49 @@ class SSEEventType(StrEnum):
     SCRIPT_UPDATED = "agent.script_updated"
     DONE = "agent.done"
     ERROR = "agent.error"
+
+
+class ShotType(StrEnum):
+    EXTREME_CLOSE_UP = "extreme_close_up"
+    CLOSE_UP = "close_up"
+    MEDIUM = "medium"
+    WIDE = "wide"
+    AERIAL = "aerial"
+    POV = "pov"
+    SCREEN_CAPTURE = "screen_capture"
+    UNKNOWN = "unknown"
+
+
+class MoodType(StrEnum):
+    CALM = "calm"
+    ENERGETIC = "energetic"
+    WARM = "warm"
+    SERIOUS = "serious"
+    PLAYFUL = "playful"
+    DRAMATIC = "dramatic"
+    NEUTRAL = "neutral"
+    UNKNOWN = "unknown"
+
+
+class IndexStatus(StrEnum):
+    NONE = "none"
+    PENDING = "pending"
+    INDEXED = "indexed"
+    STALE = "stale"
+    FAILED = "failed"
+
+
+class CoverageLevel(StrEnum):
+    GOOD = "good"
+    WEAK = "weak"
+    MISSING = "missing"
+
+
+class VerdictType(StrEnum):
+    MATCH = "match"
+    PARTIAL = "partial"
+    MISMATCH = "mismatch"
+    UNVERIFIED = "unverified"
+
+
+Lang = Literal["vi", "en"]

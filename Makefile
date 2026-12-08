@@ -1,6 +1,8 @@
-.PHONY: up up-infra down down-v ps logs migrate test test-contracts gen-types lint
+.PHONY: up up-infra down down-v ps logs migrate test test-contracts gen-types lint \
+	eval-footage eval-footage-smoke eval-harvest calibrate-footage bench-footage
 
 SERVICE ?=
+ARGS ?=
 
 up:
 	docker compose up -d --build
@@ -58,3 +60,21 @@ lint:
 	@if [ -f "apps/web/package.json" ]; then \
 		npm --prefix apps/web run typecheck; \
 	fi
+
+# --- MVP 2: footage search eval / calibration / benchmark -------------------
+# Extra flags are passed via ARGS, e.g. `make eval-footage ARGS='--config A5 --split dev'`.
+
+eval-footage:
+	uv run python tests/eval/run_eval.py $(ARGS)
+
+eval-footage-smoke:
+	uv run python tests/eval/run_eval.py --smoke $(ARGS)
+
+eval-harvest:
+	uv run python tests/eval/harvest.py $(ARGS)
+
+calibrate-footage:
+	uv run python -m footage_service.scripts.calibrate $(ARGS)
+
+bench-footage:
+	uv run python tests/eval/benchmark.py $(ARGS)

@@ -4,7 +4,7 @@ from pydantic import BaseModel, Field
 
 from contracts.enums import ErrorCode, Orientation, SSEEventType
 
-# --- RabbitMQ Topology Constants (MVP 1) ---
+# --- RabbitMQ Topology Constants (MVP 1 & MVP 2) ---
 RMQ_EXCHANGE_MEDIA = "media.direct"
 RMQ_DLX_MEDIA = "media.dlx"
 RMQ_QUEUE_FOOTAGE_INGEST = "footage.ingest"
@@ -13,12 +13,42 @@ RMQ_QUEUE_FOOTAGE_INGEST_DLQ = "footage.ingest.dlq"
 RMQ_ROUTING_FOOTAGE_INGEST_DLQ = "footage.ingest.dlq"
 MAX_INGEST_RETRIES = 3
 
+RMQ_QUEUE_FOOTAGE_INDEX = "footage.index"
+RMQ_ROUTING_FOOTAGE_INDEX = "footage.index"
+RMQ_QUEUE_FOOTAGE_INDEX_DLQ = "footage.index.dlq"
+RMQ_ROUTING_FOOTAGE_INDEX_DLQ = "footage.index.dlq"
+MAX_INDEX_RETRIES = 3
+INDEX_RETRY_BACKOFFS_S: tuple[int, ...] = (10, 60, 300)
+
+RMQ_QUEUE_FOOTAGE_REINDEX = "footage.reindex"
+RMQ_ROUTING_FOOTAGE_REINDEX = "footage.reindex"
+RMQ_QUEUE_FOOTAGE_REINDEX_DLQ = "footage.reindex.dlq"
+RMQ_ROUTING_FOOTAGE_REINDEX_DLQ = "footage.reindex.dlq"
+
 
 class FootageIngestJob(BaseModel):
     job_id: str
     footage_id: str
     raw_s3_key: str
     callback_url: str
+
+
+class FootageIndexJob(BaseModel):
+    job_id: str
+    footage_id: str
+    descriptor_hash: str
+    contract_version: str
+    embedding_model: str
+    template_variant: str
+    force: bool = False
+
+
+class FootageReindexJob(BaseModel):
+    run_id: str
+    footage_id: str
+    contract_version: str
+    embedding_model: str
+    template_variant: str
 
 
 class FootageIngestResultEvent(BaseModel):

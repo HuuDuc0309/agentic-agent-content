@@ -104,7 +104,7 @@ services:
       AGENT_SERVICE_PORT: ${AGENT_SERVICE_PORT:-8001}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       ANTHROPIC_BASE_URL: ${ANTHROPIC_BASE_URL:-http://160.187.229.104:20128/v1}
-      CLAUDE_MODEL: ${CLAUDE_MODEL:-VIP}
+      CLAUDE_MODEL: ${CLAUDE_MODEL:-high}
       AGENT_WORKSPACE_DIR: ${AGENT_WORKSPACE_DIR:-/data/agent_content_workspace}
       AGENT_MAX_TURNS: ${AGENT_MAX_TURNS:-12}
     ports:
@@ -120,6 +120,33 @@ services:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=5)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    networks:
+      - ai-content
+
+  inference-service:
+    build:
+      context: .
+      dockerfile: services/inference-service/Dockerfile
+    restart: unless-stopped
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:-dev-internal-service-token-change-me}
+      INFERENCE_SERVICE_PORT: ${INFERENCE_SERVICE_PORT:-8003}
+      EMBEDDING_PROVIDER_BASE_URL: ${EMBEDDING_PROVIDER_BASE_URL:-http://160.187.229.104:20128/v1}
+      EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-gemini/gemini-embedding-001}
+      EMBEDDING_DIM: ${EMBEDDING_DIM:-1024}
+      RERANK_MODEL: ${RERANK_MODEL:-}
+    # Internal-only: no `ports:` mapping, reachable solely via the ai-content network (TDD §14.4).
+    expose:
+      - "8003"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8003/health', timeout=5)"]
       interval: 10s
       timeout: 5s
       retries: 10
@@ -151,6 +178,27 @@ services:
       FOOTAGE_SERVICE_URL: ${FOOTAGE_SERVICE_URL:-http://footage-service:8002}
       FOOTAGE_SERVICE_PORT: ${FOOTAGE_SERVICE_PORT:-8002}
       MOCK_AI_ASSET_URI: ${MOCK_AI_ASSET_URI:-s3://footage-proxy/mock/placeholder.mp4}
+      # --- MVP 2 hybrid footage engine ---
+      INFERENCE_SERVICE_URL: ${INFERENCE_SERVICE_URL:-http://inference-service:8003}
+      ENGINE_IMPL: ${ENGINE_IMPL:-hybrid}
+      TEMPLATE_VARIANT: ${TEMPLATE_VARIANT:-natural}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-gemini/gemini-embedding-001}
+      EMBEDDING_DIM: ${EMBEDDING_DIM:-1024}
+      LLM_FAST_MODEL: ${LLM_FAST_MODEL:-high}
+      LLM_STRONG_MODEL: ${LLM_STRONG_MODEL:-high}
+      ANTHROPIC_BASE_URL: ${ANTHROPIC_BASE_URL:-http://160.187.229.104:20128/v1}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      ENABLE_MULTI_QUERY: ${ENABLE_MULTI_QUERY:-false}
+      ENABLE_RERANK_A: ${ENABLE_RERANK_A:-false}
+      ENABLE_RERANK_B: ${ENABLE_RERANK_B:-false}
+      W_DENSE_ALT: ${W_DENSE_ALT:-0.6}
+      W_SPARSE_EN: ${W_SPARSE_EN:-0.5}
+      W_SPARSE_ORIG: ${W_SPARSE_ORIG:-0.3}
+      RRF_K: ${RRF_K:-60}
+      NORMALIZE_TIMEOUT_MS: ${NORMALIZE_TIMEOUT_MS:-1500}
+      PROBE_TIMEOUT_MS: ${PROBE_TIMEOUT_MS:-1500}
+      RERANK_B_TIMEOUT_MS: ${RERANK_B_TIMEOUT_MS:-6000}
+      LLM_COST_CAP_PER_SEARCH_USD: ${LLM_COST_CAP_PER_SEARCH_USD:-0.05}
     ports:
       - "${FOOTAGE_SERVICE_PORT:-8002}:8002"
     depends_on:
@@ -162,6 +210,10 @@ services:
         condition: service_healthy
       minio-init:
         condition: service_completed_successfully
+      # service_started (not service_healthy): footage-service must still boot and
+      # degrade gracefully to sparse-only search when inference-service is slow/down.
+      inference-service:
+        condition: service_started
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health', timeout=5)"]
       interval: 10s
