@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from contracts.events import MAX_INGEST_RETRIES
+from contracts.events import INDEX_RETRY_BACKOFFS_S, MAX_INGEST_RETRIES
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -33,8 +33,13 @@ class Settings(BaseSettings):
 
     media_worker_prefetch: int = Field(default=2, ge=1)
     media_worker_max_retries: int = Field(default=MAX_INGEST_RETRIES, ge=0)
+    # One initial attempt plus one retry per configured backoff (default 10s/60s/300s).
+    media_worker_index_retry_backoffs_s: list[float] = Field(
+        default_factory=lambda: list(INDEX_RETRY_BACKOFFS_S)
+    )
     temp_work_dir: Path = Path("/tmp/media-worker")
 
+    footage_service_url: str = "http://footage-service:8002"
     callback_timeout_s: float = Field(default=10.0, gt=0.0)
     ffmpeg_bin: str = "ffmpeg"
     ffprobe_bin: str = "ffprobe"

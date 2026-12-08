@@ -13,10 +13,18 @@ from contracts.events import (
     MAX_INGEST_RETRIES,
     RMQ_DLX_MEDIA,
     RMQ_EXCHANGE_MEDIA,
+    RMQ_QUEUE_FOOTAGE_INDEX,
+    RMQ_QUEUE_FOOTAGE_INDEX_DLQ,
     RMQ_QUEUE_FOOTAGE_INGEST,
     RMQ_QUEUE_FOOTAGE_INGEST_DLQ,
+    RMQ_QUEUE_FOOTAGE_REINDEX,
+    RMQ_QUEUE_FOOTAGE_REINDEX_DLQ,
+    RMQ_ROUTING_FOOTAGE_INDEX,
+    RMQ_ROUTING_FOOTAGE_INDEX_DLQ,
     RMQ_ROUTING_FOOTAGE_INGEST,
     RMQ_ROUTING_FOOTAGE_INGEST_DLQ,
+    RMQ_ROUTING_FOOTAGE_REINDEX,
+    RMQ_ROUTING_FOOTAGE_REINDEX_DLQ,
     FootageIngestJob,
     FootageIngestResultEvent,
 )
@@ -114,10 +122,16 @@ class TestTopology:
         dlx_ex = AsyncMock()
         dlq = AsyncMock()
         ingest_q = AsyncMock()
+        index_dlq = AsyncMock()
+        index_q = AsyncMock()
+        reindex_dlq = AsyncMock()
+        reindex_q = AsyncMock()
 
         channel = AsyncMock()
         channel.declare_exchange = AsyncMock(side_effect=[media_ex, dlx_ex])
-        channel.declare_queue = AsyncMock(side_effect=[dlq, ingest_q])
+        channel.declare_queue = AsyncMock(
+            side_effect=[dlq, ingest_q, index_dlq, index_q, reindex_dlq, reindex_q]
+        )
 
         out_ex, out_q = await declare_topology(channel)
 
@@ -141,6 +155,32 @@ class TestTopology:
         )
         dlq.bind.assert_awaited_once_with(dlx_ex, routing_key=RMQ_ROUTING_FOOTAGE_INGEST_DLQ)
         ingest_q.bind.assert_awaited_once_with(media_ex, routing_key=RMQ_ROUTING_FOOTAGE_INGEST)
+
+        # MVP 2 index/reindex queues (arguments mirror footage-service/mq.py).
+        channel.declare_queue.assert_any_await(RMQ_QUEUE_FOOTAGE_INDEX_DLQ, durable=True)
+        channel.declare_queue.assert_any_await(
+            RMQ_QUEUE_FOOTAGE_INDEX,
+            durable=True,
+            arguments={
+                "x-dead-letter-exchange": RMQ_DLX_MEDIA,
+                "x-dead-letter-routing-key": RMQ_ROUTING_FOOTAGE_INDEX_DLQ,
+            },
+        )
+        channel.declare_queue.assert_any_await(RMQ_QUEUE_FOOTAGE_REINDEX_DLQ, durable=True)
+        channel.declare_queue.assert_any_await(
+            RMQ_QUEUE_FOOTAGE_REINDEX,
+            durable=True,
+            arguments={
+                "x-dead-letter-exchange": RMQ_DLX_MEDIA,
+                "x-dead-letter-routing-key": RMQ_ROUTING_FOOTAGE_REINDEX_DLQ,
+            },
+        )
+        index_dlq.bind.assert_awaited_once_with(dlx_ex, routing_key=RMQ_ROUTING_FOOTAGE_INDEX_DLQ)
+        index_q.bind.assert_awaited_once_with(media_ex, routing_key=RMQ_ROUTING_FOOTAGE_INDEX)
+        reindex_dlq.bind.assert_awaited_once_with(
+            dlx_ex, routing_key=RMQ_ROUTING_FOOTAGE_REINDEX_DLQ
+        )
+        reindex_q.bind.assert_awaited_once_with(media_ex, routing_key=RMQ_ROUTING_FOOTAGE_REINDEX)
 
 
 class TestWorkerLifecycle:

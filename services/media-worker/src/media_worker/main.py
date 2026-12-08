@@ -5,11 +5,12 @@ from pathlib import Path
 
 import aio_pika
 import httpx
-from aio_pika.abc import AbstractRobustConnection
+from aio_pika.abc import AbstractQueue, AbstractRobustConnection
+from contracts.events import RMQ_QUEUE_FOOTAGE_INDEX, RMQ_QUEUE_FOOTAGE_REINDEX
 
 from media_worker.config import Settings
 from media_worker.s3 import S3Storage
-from media_worker.worker import MediaIngestWorker, declare_topology
+from media_worker.worker import FootageIndexWorker, MediaIngestWorker, declare_topology
 
 logger = logging.getLogger(__name__)
 
@@ -68,8 +69,7 @@ async def run_worker(settings: Settings | None = None) -> None:
         region_name=settings.minio_region,
     )
 
-    consumer_tag: str | None = None
-    ingest_queue = None
+    consumer_tags: list[tuple[AbstractQueue, str]] = []
 
     async with httpx.AsyncClient() as http_client:
         try:
@@ -83,18 +83,34 @@ async def run_worker(settings: Settings | None = None) -> None:
                 http_client=http_client,
                 media_exchange=media_exchange,
             )
-            consumer_tag = await ingest_queue.consume(worker.handle_message)
+            ingest_tag = await ingest_queue.consume(worker.handle_message)
+            consumer_tags.append((ingest_queue, ingest_tag))
             logger.info(
                 "media-worker consuming queue=%s prefetch=%d max_retries=%d",
                 ingest_queue.name,
                 settings.media_worker_prefetch,
                 settings.media_worker_max_retries,
             )
+
+            index_worker = FootageIndexWorker(settings=settings, http_client=http_client)
+            index_queue = await channel.get_queue(RMQ_QUEUE_FOOTAGE_INDEX)
+            reindex_queue = await channel.get_queue(RMQ_QUEUE_FOOTAGE_REINDEX)
+            index_tag = await index_queue.consume(index_worker.handle_index_message)
+            consumer_tags.append((index_queue, index_tag))
+            reindex_tag = await reindex_queue.consume(index_worker.handle_reindex_message)
+            consumer_tags.append((reindex_queue, reindex_tag))
+            logger.info(
+                "media-worker consuming queues=%s,%s backoffs=%s",
+                index_queue.name,
+                reindex_queue.name,
+                settings.media_worker_index_retry_backoffs_s,
+            )
+
             await stop_event.wait()
         finally:
-            if ingest_queue is not None and consumer_tag is not None:
+            for queue, tag in consumer_tags:
                 try:
-                    await ingest_queue.cancel(consumer_tag)
+                    await queue.cancel(tag)
                 except Exception:
                     logger.debug("Failed to cancel consumer cleanly", exc_info=True)
             await connection.close()

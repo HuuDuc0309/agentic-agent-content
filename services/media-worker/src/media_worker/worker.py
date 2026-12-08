@@ -1,6 +1,7 @@
+import asyncio
 import logging
 import shutil
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -8,15 +9,26 @@ from uuid import uuid4
 import aio_pika
 import httpx
 from aio_pika.abc import AbstractChannel, AbstractExchange, AbstractIncomingMessage, AbstractQueue
+from contracts.enums import IndexStatus
 from contracts.events import (
     RMQ_DLX_MEDIA,
     RMQ_EXCHANGE_MEDIA,
+    RMQ_QUEUE_FOOTAGE_INDEX,
+    RMQ_QUEUE_FOOTAGE_INDEX_DLQ,
     RMQ_QUEUE_FOOTAGE_INGEST,
     RMQ_QUEUE_FOOTAGE_INGEST_DLQ,
+    RMQ_QUEUE_FOOTAGE_REINDEX,
+    RMQ_QUEUE_FOOTAGE_REINDEX_DLQ,
+    RMQ_ROUTING_FOOTAGE_INDEX,
+    RMQ_ROUTING_FOOTAGE_INDEX_DLQ,
     RMQ_ROUTING_FOOTAGE_INGEST,
     RMQ_ROUTING_FOOTAGE_INGEST_DLQ,
+    RMQ_ROUTING_FOOTAGE_REINDEX,
+    RMQ_ROUTING_FOOTAGE_REINDEX_DLQ,
+    FootageIndexJob,
     FootageIngestJob,
     FootageIngestResultEvent,
+    FootageReindexJob,
 )
 from pydantic import ValidationError
 
@@ -44,7 +56,7 @@ def get_retry_count(headers: Mapping[str, Any] | None) -> int:
 
 
 async def declare_topology(channel: AbstractChannel) -> tuple[AbstractExchange, AbstractQueue]:
-    """Declare RabbitMQ exchanges, queues, and DLQ bindings per MVP-1 contract."""
+    """Declare RabbitMQ exchanges, queues, and DLQ bindings per MVP-1/MVP-2 contract."""
     media_exchange = await channel.declare_exchange(
         RMQ_EXCHANGE_MEDIA,
         aio_pika.ExchangeType.DIRECT,
@@ -71,7 +83,59 @@ async def declare_topology(channel: AbstractChannel) -> tuple[AbstractExchange, 
         },
     )
     await ingest_queue.bind(media_exchange, routing_key=RMQ_ROUTING_FOOTAGE_INGEST)
+
+    # MVP 2 background queues. The argument set must stay identical to the one
+    # declared by footage-service/src/footage_service/mq.py so that both
+    # services can declare the same durable queue without PRECONDITION_FAILED.
+    await _declare_dlq_backed_queue(
+        channel,
+        exchange=media_exchange,
+        dlx=dlx_exchange,
+        queue_name=RMQ_QUEUE_FOOTAGE_INDEX,
+        routing_key=RMQ_ROUTING_FOOTAGE_INDEX,
+        dlq_name=RMQ_QUEUE_FOOTAGE_INDEX_DLQ,
+        dlq_routing_key=RMQ_ROUTING_FOOTAGE_INDEX_DLQ,
+    )
+    await _declare_dlq_backed_queue(
+        channel,
+        exchange=media_exchange,
+        dlx=dlx_exchange,
+        queue_name=RMQ_QUEUE_FOOTAGE_REINDEX,
+        routing_key=RMQ_ROUTING_FOOTAGE_REINDEX,
+        dlq_name=RMQ_QUEUE_FOOTAGE_REINDEX_DLQ,
+        dlq_routing_key=RMQ_ROUTING_FOOTAGE_REINDEX_DLQ,
+    )
     return media_exchange, ingest_queue
+
+
+async def _declare_dlq_backed_queue(
+    channel: AbstractChannel,
+    *,
+    exchange: AbstractExchange,
+    dlx: AbstractExchange,
+    queue_name: str,
+    routing_key: str,
+    dlq_name: str,
+    dlq_routing_key: str,
+) -> AbstractQueue:
+    """Declare a durable queue whose dead letters route to ``dlq_name``."""
+    dlq = await channel.declare_queue(dlq_name, durable=True)
+    await dlq.bind(dlx, routing_key=dlq_routing_key)
+
+    queue = await channel.declare_queue(
+        queue_name,
+        durable=True,
+        arguments={
+            "x-dead-letter-exchange": RMQ_DLX_MEDIA,
+            "x-dead-letter-routing-key": dlq_routing_key,
+        },
+    )
+    await queue.bind(exchange, routing_key=routing_key)
+    return queue
+
+
+def _error_message(exc: BaseException) -> str:
+    return str(exc) or exc.__class__.__name__
 
 
 class MediaIngestWorker:
@@ -255,4 +319,250 @@ class MediaIngestWorker:
             job.footage_id,
             result.duration_s or 0.0,
             result.orientation.value if result.orientation else "unknown",
+        )
+
+
+class FootageIndexWorker:
+    """Consumes ``footage.index`` / ``footage.reindex`` jobs and drives footage-service indexing.
+
+    The worker never touches PostgreSQL directly: it calls the internal REST
+    endpoints of footage-service with ``X-Internal-Service-Token``. Indexing
+    happens synchronously inside that service, so a transient failure surfaces
+    as an HTTP error (or transport error) and is retried here with the
+    contract backoff schedule (10s / 60s / 300s).
+    """
+
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        http_client: httpx.AsyncClient,
+        index_backoffs: Sequence[float] | None = None,
+        sleep: Any = None,
+    ) -> None:
+        self.settings = settings
+        self.http_client = http_client
+        self.index_backoffs = (
+            list(index_backoffs)
+            if index_backoffs is not None
+            else list(settings.media_worker_index_retry_backoffs_s)
+        )
+        # Non-blocking sleep keeps the event loop (and the other consumer)
+        # responsive while a retry waits.
+        self._sleep = sleep or asyncio.sleep
+        self._base_url = settings.footage_service_url.rstrip("/")
+
+    def _headers(self, request_id: str) -> dict[str, str]:
+        return {
+            "X-Internal-Service-Token": self.settings.internal_service_token,
+            "X-Request-Id": request_id,
+        }
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        request_id: str,
+        params: dict[str, str] | None = None,
+        json_body: dict[str, Any] | None = None,
+    ) -> httpx.Response:
+        response = await self.http_client.request(
+            method,
+            f"{self._base_url}{path}",
+            params=params,
+            json=json_body,
+            headers=self._headers(request_id),
+            timeout=self.settings.callback_timeout_s,
+        )
+        if not response.is_success:
+            # Surface a short server detail so it lands in index_status.error.
+            detail = response.text.strip()[:500]
+            raise httpx.HTTPStatusError(
+                f"{method} {path} -> {response.status_code}: {detail}",
+                request=response.request,
+                response=response,
+            )
+        return response
+
+    async def _trigger_index(
+        self,
+        *,
+        footage_id: str,
+        force: bool,
+        request_id: str,
+        run_id: str | None = None,
+    ) -> httpx.Response:
+        params: dict[str, str] = {"force": "true" if force else "false"}
+        if run_id is not None:
+            params["run_id"] = run_id
+        return await self._request(
+            "POST",
+            f"/internal/footage/{footage_id}/index",
+            request_id=request_id,
+            params=params,
+        )
+
+    async def _report_failed(
+        self,
+        *,
+        footage_id: str,
+        request_id: str,
+        error: str,
+        run_id: str | None = None,
+    ) -> None:
+        params = {"run_id": run_id} if run_id is not None else None
+        await self._request(
+            "PATCH",
+            f"/internal/footage/{footage_id}/index-status",
+            request_id=request_id,
+            params=params,
+            json_body={
+                "footage_id": footage_id,
+                "index_status": IndexStatus.FAILED.value,
+                "error": error,
+            },
+        )
+
+    async def _run_with_retries(
+        self,
+        *,
+        label: str,
+        footage_id: str,
+        index_call: Any,
+    ) -> bool:
+        """Run ``index_call`` with backoff retries. Returns True on success."""
+        max_attempts = len(self.index_backoffs) + 1
+        for attempt in range(1, max_attempts + 1):
+            try:
+                await index_call()
+            except Exception as exc:
+                if attempt >= max_attempts:
+                    logger.error(
+                        "%s footage_id=%s exhausted %d attempts: %s",
+                        label,
+                        footage_id,
+                        max_attempts,
+                        exc,
+                        exc_info=True,
+                    )
+                    raise
+                delay = self.index_backoffs[attempt - 1]
+                logger.warning(
+                    "%s footage_id=%s failed on attempt %d/%d (%s); retrying in %.1fs",
+                    label,
+                    footage_id,
+                    attempt,
+                    max_attempts,
+                    exc,
+                    delay,
+                )
+                await self._sleep(delay)
+            else:
+                return True
+        return False
+
+    async def _handle_index_job(self, job: FootageIndexJob) -> None:
+        request_id = job.job_id or f"job_{uuid4().hex[:16]}"
+        logger.info(
+            "Processing footage.index job_id=%s footage_id=%s force=%s",
+            job.job_id,
+            job.footage_id,
+            job.force,
+        )
+        await self._run_with_retries(
+            label="footage.index job",
+            footage_id=job.footage_id,
+            index_call=lambda: self._trigger_index(
+                footage_id=job.footage_id,
+                force=job.force,
+                request_id=request_id,
+            ),
+        )
+
+    async def _handle_reindex_job(self, job: FootageReindexJob) -> None:
+        request_id = job.run_id or f"job_{uuid4().hex[:16]}"
+        logger.info(
+            "Processing footage.reindex run_id=%s footage_id=%s",
+            job.run_id,
+            job.footage_id,
+        )
+        await self._run_with_retries(
+            label="footage.reindex job",
+            footage_id=job.footage_id,
+            index_call=lambda: self._trigger_index(
+                footage_id=job.footage_id,
+                force=True,
+                request_id=request_id,
+                run_id=job.run_id,
+            ),
+        )
+
+    async def _fail_and_dead_letter(
+        self,
+        message: AbstractIncomingMessage,
+        *,
+        footage_id: str,
+        request_id: str,
+        error: str,
+        run_id: str | None = None,
+    ) -> None:
+        try:
+            await self._report_failed(
+                footage_id=footage_id,
+                request_id=request_id,
+                error=error,
+                run_id=run_id,
+            )
+        except Exception:
+            logger.exception(
+                "Failed to report index_status=failed for footage_id=%s", footage_id
+            )
+        await message.nack(requeue=False)
+
+    async def handle_index_message(self, message: AbstractIncomingMessage) -> None:
+        try:
+            job = FootageIndexJob.model_validate_json(message.body)
+        except (ValidationError, ValueError):
+            logger.exception("Invalid FootageIndexJob payload; dead-lettering message")
+            await message.nack(requeue=False)
+            return
+
+        try:
+            await self._handle_index_job(job)
+        except Exception as exc:
+            await self._fail_and_dead_letter(
+                message,
+                footage_id=job.footage_id,
+                request_id=job.job_id or f"job_{uuid4().hex[:16]}",
+                error=_error_message(exc),
+            )
+            return
+
+        await message.ack()
+        logger.info("Completed footage.index job_id=%s footage_id=%s", job.job_id, job.footage_id)
+
+    async def handle_reindex_message(self, message: AbstractIncomingMessage) -> None:
+        try:
+            job = FootageReindexJob.model_validate_json(message.body)
+        except (ValidationError, ValueError):
+            logger.exception("Invalid FootageReindexJob payload; dead-lettering message")
+            await message.nack(requeue=False)
+            return
+
+        try:
+            await self._handle_reindex_job(job)
+        except Exception as exc:
+            await self._fail_and_dead_letter(
+                message,
+                footage_id=job.footage_id,
+                request_id=job.run_id or f"job_{uuid4().hex[:16]}",
+                error=_error_message(exc),
+                run_id=job.run_id,
+            )
+            return
+
+        await message.ack()
+        logger.info(
+            "Completed footage.reindex run_id=%s footage_id=%s", job.run_id, job.footage_id
         )
